@@ -1,0 +1,7 @@
+/* Layout glue only: the device panel spans both rows beside the link check
+   and startup panels. Collapses with the body grid at the mobile breakpoint. */
+.bluetooth-device-panel { grid-row: span 2; }
+
+@media (max-width: 768px) {
+  .bluetooth-device-panel { grid-row: auto; }
+}

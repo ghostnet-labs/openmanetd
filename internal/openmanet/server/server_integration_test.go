@@ -4,9 +4,15 @@ package server_test
 
 import (
 	"context"
+
+	"connectrpc.com/connect"
+	pb "github.com/openmanet/openmanetd/internal/api/openmanet/video/v1"
+	vc "github.com/openmanet/openmanetd/internal/api/openmanet/video/v1/videov1connect"
+	"google.golang.org/protobuf/types/known/emptypb"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/openmanet/openmanetd/internal/config"
 	"github.com/openmanet/openmanetd/internal/openmanet/server"
@@ -52,6 +58,26 @@ func sendPreflight(t *testing.T, srv *httptest.Server, origin string) *http.Resp
 	return resp
 }
 
+// The streams of ROAPI and of the web audio last for hours. A write timeout would end them.
+func TestAPIServer_HasNoWriteTimeout(t *testing.T) {
+	api := server.NewAPIServer(server.APIServer{
+		Cfg: config.NewWithoutWatch(viper.New()),
+		Log: zerolog.Nop(),
+	})
+
+	assert.Zero(t, api.ApiServer.WriteTimeout)
+}
+
+// StreamAudio takes the read timeout off for itself alone. For every other call it stays.
+func TestAPIServer_KeepsItsReadTimeout(t *testing.T) {
+	api := server.NewAPIServer(server.APIServer{
+		Cfg: config.NewWithoutWatch(viper.New()),
+		Log: zerolog.Nop(),
+	})
+
+	assert.Equal(t, 30*time.Second, api.ApiServer.ReadTimeout)
+}
+
 func TestAPIServerCORS_untrustedOriginPreflightRejected(t *testing.T) {
 	srv := newCORSTestServer(t)
 
@@ -89,4 +115,16 @@ func TestAPIServerCORS_untrustedOriginGetsNoCORSHeadersOnRequest(t *testing.T) {
 
 	assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
 	assert.Empty(t, resp.Header.Get("Access-Control-Allow-Credentials"))
+}
+
+func TestVideoServiceRegistered(t *testing.T) {
+	srv := newCORSTestServer(t)
+	client := vc.NewVideoServiceClient(srv.Client(), srv.URL)
+	settings, err := client.GetVideoSettings(t.Context(), &emptypb.Empty{})
+	require.NoError(t, err)
+	require.NotNil(t, settings.Options)
+	_, err = client.UpdateVideoSettings(t.Context(), &pb.UpdateVideoSettingsRequest{})
+	require.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(err))
+	_, err = client.ExecuteVideoTransfer(t.Context(), &pb.ExecuteVideoTransferRequest{Kind: "unknown", Action: "open"})
+	require.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(err))
 }

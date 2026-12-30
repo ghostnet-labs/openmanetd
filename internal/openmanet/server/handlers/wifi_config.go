@@ -292,6 +292,30 @@ func (s *WifiConfigService) readRadioSettings(radioName string) (*wificonfigv1.R
 		Mode:       WifiModeToProto(iface.Mode),
 	}
 
+	if strings.EqualFold(dev.Type, "morse") {
+		defaultDistance := uint32(6000)
+		timeout := estimateAckTimeout(defaultDistance) // Keep aligned with netifd-morse.
+
+		if dev.AckTimeoutAdjust == "" {
+			settings.LinkDistanceMeters = &defaultDistance
+		} else {
+			value, err := strconv.ParseUint(dev.AckTimeoutAdjust, 10, 32)
+			if err != nil {
+				return nil, wificonfigv1.WifiBand_WIFI_BAND_UNSPECIFIED,
+					connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("invalid ACK timeout adjustment: %w", err)) //nolint:wrapcheck // preserve the RPC status
+			}
+
+			timeout = uint32(value)
+		}
+
+		settings.AckTimeoutAdjust = &timeout
+
+		if v, err := strconv.ParseUint(dev.LinkDistanceMeters, 10, 32); err == nil && v > 0 && estimateAckTimeout(uint32(v)) == timeout {
+			distance := uint32(v)
+			settings.LinkDistanceMeters = &distance
+		}
+	}
+
 	if iface.MeshID != "" {
 		settings.MeshId = strPtr(iface.MeshID)
 	}
@@ -374,7 +398,7 @@ func (s *WifiConfigService) UpdateRadioSettings(ctx context.Context, req *wifico
 		return nil, err
 	}
 
-	if err := s.stageRadioSettings(ctx, req.GetRadioName(), req.GetSettings()); err != nil {
+	if err := s.stageRadioUpdate(ctx, req); err != nil {
 		var sw *stageWriteError
 		if errors.As(err, &sw) {
 			return &wificonfigv1.UpdateRadioSettingsResponse{Success: false, Message: strPtr(sw.msg)}, nil
@@ -391,6 +415,44 @@ func (s *WifiConfigService) UpdateRadioSettings(ctx context.Context, req *wifico
 	}
 
 	return &wificonfigv1.UpdateRadioSettingsResponse{Success: true}, nil
+}
+
+// estimateAckTimeout adds round-trip propagation (about 150 meters per µs)
+// to the 60 µs adjustment observed on the stock MM8108. Round up for partial µs.
+func estimateAckTimeout(meters uint32) uint32 {
+	return 60 + uint32((uint64(meters)+149)/150)
+}
+
+func (s *WifiConfigService) linkDistanceConfig(radio string, meters uint32) (*network.UCIWirelessDevice, error) {
+	if meters == 0 || !network.IsMorseDevice(s.ConfigReader, radio) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("link distance requires a Morse radio and a positive distance")) //nolint:wrapcheck // RPC status
+	}
+
+	return &network.UCIWirelessDevice{
+		LinkDistanceMeters: strconv.FormatUint(uint64(meters), 10),
+		AckTimeoutAdjust:   strconv.FormatUint(uint64(estimateAckTimeout(meters)), 10),
+	}, nil
+}
+
+func (s *WifiConfigService) stageRadioUpdate(ctx context.Context, req *wificonfigv1.UpdateRadioSettingsRequest) error {
+	if req.LinkDistanceMeters == nil {
+		return s.stageRadioSettings(ctx, req.GetRadioName(), req.GetSettings())
+	}
+
+	if req.Settings != nil {
+		return connect.NewError(connect.CodeInvalidArgument, errors.New("supply distance in settings for a combined update")) //nolint:wrapcheck // RPC status
+	}
+
+	cfg, err := s.linkDistanceConfig(req.GetRadioName(), req.GetLinkDistanceMeters())
+	if err != nil {
+		return err
+	}
+
+	if err := network.SetWirelessDeviceConfigWithReader(req.GetRadioName(), cfg, s.ConfigReader); err != nil {
+		return &stageWriteError{msg: fmt.Sprintf("save link distance: %v", err)}
+	}
+
+	return nil
 }
 
 // ApplyRadioSettingsBatch stages every update under one lock and
@@ -497,6 +559,22 @@ func (s *WifiConfigService) stageRadioSettings(ctx context.Context, radioName st
 	// the UCI option alone rather than forcing 0 dBm.
 	devCfg := &network.UCIWirelessDevice{
 		Channel: settings.GetChannel(),
+	}
+
+	if settings.LinkDistanceMeters != nil {
+		cfg, err := s.linkDistanceConfig(radioName, settings.GetLinkDistanceMeters())
+		if err != nil {
+			return err
+		}
+
+		devCfg.LinkDistanceMeters = cfg.LinkDistanceMeters
+		devCfg.AckTimeoutAdjust = cfg.AckTimeoutAdjust
+	} else if settings.AckTimeoutAdjust != nil {
+		if !network.IsMorseDevice(s.ConfigReader, radioName) {
+			return connect.NewError(connect.CodeInvalidArgument, errors.New("ACK timeout adjustment requires a Morse radio")) //nolint:wrapcheck // preserve the RPC status
+		}
+
+		devCfg.AckTimeoutAdjust = strconv.FormatUint(uint64(settings.GetAckTimeoutAdjust()), 10)
 	}
 
 	if settings.GetTxPower() > 0 {
@@ -613,8 +691,18 @@ func (s *WifiConfigService) stageRadioSettings(ctx context.Context, radioName st
 
 	ifaceCfg.Disabled = ifaceDisabledValue(settings)
 
+	batmanHaLow := effMode == uciModeMesh && s.isHaLowRadio(radioName) &&
+		s.isBatmanMeshInterface(ifaceName, ifaceCfg.Network)
+	if batmanHaLow {
+		ifaceCfg.MeshFwding = "0"
+	}
+
 	if err := network.SetWirelessIfaceConfigWithReader(ifaceName, ifaceCfg, s.ConfigReader); err != nil {
 		return &stageWriteError{msg: fmt.Sprintf("failed to update iface config: %v", err)}
+	}
+
+	if batmanHaLow {
+		return s.syncHaLowMeshForwarding(ifaceName, ifaceSections)
 	}
 
 	return nil
@@ -650,6 +738,76 @@ func (s *WifiConfigService) stageBorrowedMeshKey(radioName, ifaceName string, cf
 	s.Log.Info().Str("radio", radioName).Msg("Mesh switch without a password: using the HaLow mesh key")
 
 	return nil
+}
+
+func (s *WifiConfigService) isHaLowRadio(radio string) bool {
+	band, _ := s.ConfigReader.Get(wirelessConfig, radio, "band")
+
+	return (len(band) > 0 && band[0] == "s1g") || network.IsMorseDevice(s.ConfigReader, radio)
+}
+
+func (s *WifiConfigService) isBatmanMeshInterface(iface, requestedNetwork string) bool {
+	networks := []string{requestedNetwork}
+	if requestedNetwork == "" {
+		networks, _ = s.ConfigReader.Get(wirelessConfig, iface, "network")
+	}
+
+	// Treat multiple bindings as ambiguous: a BATMAN hardif alongside an
+	// unrelated network is not sufficient evidence for a global change.
+	if len(networks) != 1 {
+		return false
+	}
+
+	names := strings.Fields(networks[0])
+
+	return len(names) == 1 && network.IsBatmanHardif(s.ConfigReader, names[0])
+}
+
+// syncHaLowMeshForwarding runs after the wireless and network writes commit.
+// mesh11sd uses its global mesh_params for HaLow interfaces. Keep the setting
+// intact if any other configured HaLow mesh could rely on native forwarding.
+func (s *WifiConfigService) syncHaLowMeshForwarding(ifaceName string, ifaceSections []string) error {
+	for _, other := range ifaceSections {
+		if other == ifaceName || s.effectiveIfaceMode(other, "") != uciModeMesh {
+			continue
+		}
+
+		radio, _ := s.ConfigReader.Get(wirelessConfig, other, "device")
+		if len(radio) != 1 || (s.isHaLowRadio(radio[0]) && !s.isBatmanMeshInterface(other, "")) {
+			return nil
+		}
+	}
+
+	// An absent option cannot override wireless, including when mesh11sd
+	// is not installed. Set only an existing value that needs correction.
+	params, err := network.GetMesh11sdMeshParamsWithReader(s.ConfigReader)
+	if err != nil {
+		return &stageWriteError{msg: fmt.Sprintf("radio saved but mesh11sd settings could not be read: %v", err)}
+	}
+
+	if params.MeshFwding == "" || params.MeshFwding == "0" {
+		return nil
+	}
+
+	if err := network.SetMeshFwding(s.ConfigReader, "0"); err != nil {
+		return s.mesh11sdWriteFailed(err)
+	}
+
+	if err := network.CommitMesh11sd(s.ConfigReader); err != nil {
+		return s.mesh11sdWriteFailed(err)
+	}
+
+	return nil
+}
+
+func (s *WifiConfigService) mesh11sdWriteFailed(err error) error {
+	// Drop any uncommitted mesh11sd edit so a later radio write cannot
+	// commit it after the eligibility check has changed.
+	if reloadErr := s.ConfigReader.ReloadConfig(); reloadErr != nil {
+		err = errors.Join(err, fmt.Errorf("refresh UCI after failed mesh11sd write: %w", reloadErr))
+	}
+
+	return &stageWriteError{msg: fmt.Sprintf("radio saved but mesh11sd forwarding could not be updated: %v", err)}
 }
 
 // radioSupportsSecondaryMesh reports whether radioName is backed by a

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -15,12 +16,23 @@ import (
 	"github.com/openmanet/openmanetd/internal/comms/control"
 	"github.com/openmanet/openmanetd/internal/comms/device"
 	"github.com/openmanet/openmanetd/internal/comms/gpio"
+	"github.com/openmanet/openmanetd/internal/comms/linkwatch"
 	"github.com/openmanet/openmanetd/internal/comms/rtp"
 	"github.com/openmanet/openmanetd/internal/comms/talkgroup"
 	"github.com/openmanet/openmanetd/internal/comms/webaudio"
 	"github.com/openmanet/openmanetd/internal/config"
 	"github.com/openmanet/openmanetd/internal/util/board"
 )
+
+// openHardwareAudio opens the sound card through cfg.startHardwareAudioFn when
+// set (test seam), and otherwise with startHardwareAudio.
+func (cfg *CommsConfig) openHardwareAudio(rt *CommsRuntime) (func(), error) {
+	if cfg.startHardwareAudioFn != nil {
+		return cfg.startHardwareAudioFn(rt)
+	}
+
+	return cfg.startHardwareAudio(rt)
+}
 
 // startHardwareAudio constructs an audio.Init bound to cfg/rt, builds the
 // per-port playback slots, and starts the malgo streams. Returns the cleanup
@@ -29,7 +41,7 @@ import (
 // Extracted from Start so that Start's cognitive complexity stays under the
 // linter threshold and the audio sub-package wiring lives next to its other
 // per-port helpers.
-func (cfg *CommsConfig) startHardwareAudio(rt *CommsRuntime) (cleanup func(), err error) {
+func (cfg *CommsConfig) startHardwareAudio(rt *CommsRuntime) (func(), error) {
 	audioInit := &audio.Init{
 		Deps: audio.Deps{
 			Log:                    cfg.Log,
@@ -47,12 +59,69 @@ func (cfg *CommsConfig) startHardwareAudio(rt *CommsRuntime) (cleanup func(), er
 		},
 	}
 
-	// beepChannelDepth is the one-shot side channel that the TX path
-	// (transmit.go beginTransmission/endTransmission) uses to inject
-	// start/stop beep tones. The malgo playback callback drains it
-	// before falling through to playoutOneFrame.
-	const beepChannelDepth = 4
+	if rt.radio != nil {
+		audioInit.Gate = headsetGate{rt: rt}
+		audioInit.OnFrame = rt.radio.hearMicrophone
+	}
 
+	slots := cfg.playbackSlots(rt)
+
+	startStreams := cfg.startStreamsFn
+	if startStreams == nil {
+		startStreams = (*audio.Init).StartHardware
+	}
+
+	broadcast, cleanup, hwErr := startStreams(audioInit, slots)
+	if hwErr != nil {
+		// The SetStream hooks may have stored streams that StartHardware's
+		// unwind already closed; detach them so a later toggle or beep can
+		// never call into a freed malgo device.
+		for _, pc := range rt.Ports {
+			pc.clearPlaybackStream()
+		}
+
+		return nil, hwErr
+	}
+
+	if cfg.BluetoothSession != nil {
+		cfg.BluetoothSession.ObserveAudioReady(true)
+	}
+
+	rt.SetBroadcast(broadcast)
+	rt.PlaybackOutputLatency = audioInit.PlaybackOutputLatency
+
+	// StartHardware started every playback stream; record that, then
+	// re-sleep the streams of ports that are not receive-enabled (P4: an
+	// idle port must not keep a malgo RT thread waking every 20 ms).
+	cfg.markAndSyncPlayback(rt)
+
+	return cfg.hardwareAudioCleanup(rt, cleanup), nil
+}
+
+// hardwareAudioCleanup captures the underlying closer independently of the
+// caller's return value. A named cleanup result must never capture itself when
+// the wrapper is returned: that caused recursive cleanup on Disconnect.
+func (cfg *CommsConfig) hardwareAudioCleanup(rt *CommsRuntime, closeHardware func()) func() {
+	// Detach the per-port streams before the hardware cleanup closes
+	// them, for the same freed-device reason as the failure path above.
+	return func() {
+		if cfg.BluetoothSession != nil {
+			cfg.BluetoothSession.ObserveAudioReady(false)
+		}
+
+		for _, pc := range rt.Ports {
+			pc.clearPlaybackStream()
+		}
+
+		closeHardware()
+	}
+}
+
+// playbackSlots builds the audio slot of every receive-capable port for
+// startHardwareAudio. Each slot reuses the port's PlaybackBuffer after
+// discarding frames queued while no stream was consuming it, and never assigns
+// the field (see buildSinglePortChannel).
+func (cfg *CommsConfig) playbackSlots(rt *CommsRuntime) []audio.PortSlot {
 	slots := make([]audio.PortSlot, 0, len(rt.Ports))
 
 	for i := range rt.Ports {
@@ -61,7 +130,7 @@ func (cfg *CommsConfig) startHardwareAudio(rt *CommsRuntime) (cleanup func(), er
 			continue
 		}
 
-		pc.PlaybackBuffer = make(chan []int16, beepChannelDepth)
+		drainFrames(pc.PlaybackBuffer)
 
 		pcRef := pc
 
@@ -74,37 +143,7 @@ func (cfg *CommsConfig) startHardwareAudio(rt *CommsRuntime) (cleanup func(), er
 		})
 	}
 
-	broadcast, cleanup, hwErr := audioInit.StartHardware(slots)
-	if hwErr != nil {
-		// The SetStream hooks may have stored streams that StartHardware's
-		// unwind already closed; detach them so a later toggle or beep can
-		// never call into a freed malgo device.
-		for _, pc := range rt.Ports {
-			pc.clearPlaybackStream()
-		}
-
-		return nil, hwErr
-	}
-
-	rt.SetBroadcast(broadcast)
-	rt.PlaybackOutputLatency = audioInit.PlaybackOutputLatency
-
-	// StartHardware started every playback stream; record that, then
-	// re-sleep the streams of ports that are not receive-enabled (P4: an
-	// idle port must not keep a malgo RT thread waking every 20 ms).
-	cfg.markAndSyncPlayback(rt)
-
-	// Detach the per-port streams before the hardware cleanup closes
-	// them, for the same freed-device reason as the failure path above.
-	wrapped := func() {
-		for _, pc := range rt.Ports {
-			pc.clearPlaybackStream()
-		}
-
-		cleanup()
-	}
-
-	return wrapped, nil
+	return slots
 }
 
 // markAndSyncPlayback records that StartHardware started every installed
@@ -162,9 +201,10 @@ const (
 )
 
 // initAudioIO wires up the local audio path for cfg.ControlSource. In web
-// mode it constructs a webaudio bridge; in non-web modes (openvlm, nanoptt,
-// roip) it tries to open the malgo capture/playback streams, retrying up to
-// audioInitAttempts times with cfg.audioInitRetryDelay between attempts.
+// mode it constructs a webaudio bridge, and with the none source it does
+// nothing. Otherwise it tries to open the malgo capture/playback streams,
+// retrying up to audioInitAttempts times with cfg.audioInitRetryDelay between
+// attempts.
 //
 // A failure to bring up local audio is non-fatal: the comms subsystem stays
 // alive so RTP relay between mesh peers continues, and the WebUI's
@@ -178,15 +218,22 @@ func (cfg *CommsConfig) initAudioIO(ctx context.Context, rt *CommsRuntime) func(
 	if cfg.ControlSource == controlSourceWeb {
 		// Web mode: skip the malgo pipeline entirely; the browser provides audio I/O.
 		rt.WebBridge = webaudio.NewBridge(cfg.Log, func(payload []byte) {
+			// Browser audio is not gated by the PTT state machine, so with no
+			// transmission open, drop it while no peer can hear it, whatever
+			// the client did after a refusal. An accepted transmission is
+			// never cut off mid-sentence, as on hardware PTT.
+			if !rt.Broadcasting.Load() && cfg.webAudioBlocked(rt) {
+				return
+			}
+
 			cfg.sendToAllPorts(rt, payload)
 		})
 
 		return nil
 	}
 
-	startHA := cfg.startHardwareAudioFn
-	if startHA == nil {
-		startHA = cfg.startHardwareAudio
+	if !cfg.hasLocalAudio() {
+		return nil
 	}
 
 	if gateErr := cfg.pairedAudioGate(); gateErr != nil {
@@ -199,7 +246,7 @@ func (cfg *CommsConfig) initAudioIO(ctx context.Context, rt *CommsRuntime) func(
 	var lastErr error
 
 	for attempt := 1; attempt <= audioInitAttempts; attempt++ {
-		cleanup, hwErr := startHA(rt)
+		cleanup, hwErr := cfg.openHardwareAudio(rt)
 		if hwErr == nil {
 			if attempt > 1 {
 				cfg.Log.Info().Int("attempt", attempt).Msg("comms: hardware audio init succeeded after retry")
@@ -272,16 +319,11 @@ func (cfg *CommsConfig) tryAudioRecovery(rt *CommsRuntime, attempt int) bool {
 		cfg.detectALSACard()
 	}
 
-	startHA := cfg.startHardwareAudioFn
-	if startHA == nil {
-		startHA = cfg.startHardwareAudio
-	}
-
 	err := cfg.pairedAudioGate()
 
 	var cleanup func()
 	if err == nil {
-		cleanup, err = startHA(rt)
+		cleanup, err = cfg.openHardwareAudio(rt)
 	}
 
 	if err != nil {
@@ -301,17 +343,20 @@ func (cfg *CommsConfig) tryAudioRecovery(rt *CommsRuntime, attempt int) bool {
 	rt.audioCleanup = cleanup
 	cfg.recordAudioCard(rt)
 
-	cfg.applyMixerStartup()
+	cfg.applyMixerStartup(nil)
 
 	cfg.Log.Info().Msg("comms: hardware audio recovered")
 
 	return true
 }
 
-// applyMixerStartup invokes the wired startup mixer re-apply, if any.
-func (cfg *CommsConfig) applyMixerStartup() {
-	if cfg.AudioMixerStartup != nil {
-		cfg.AudioMixerStartup()
+// applyMixerStartup invokes the wired startup mixer re-apply, if any. Not with
+// the none source: the re-apply detects a sound card and sets its levels. The
+// web source keeps it, although it opens no streams. It reports to log, or to the
+// mixer's own logger when that is nil.
+func (cfg *CommsConfig) applyMixerStartup(log *zerolog.Logger) {
+	if cfg.AudioMixerStartup != nil && normalizeControlSource(cfg.ControlSource) != controlSourceNone {
+		cfg.AudioMixerStartup(log)
 	}
 }
 
@@ -327,6 +372,157 @@ func (cfg *CommsConfig) detectALSACard() {
 	}
 
 	control.DetectAndSetALSACard(cfg.Log)
+}
+
+// detectCardAtStart detects the OpenVLM's ALSA card for the sources that open
+// that device.
+func (cfg *CommsConfig) detectCardAtStart() {
+	if cfg.ControlSource == defaultCtrlSrc || cfg.ControlSource == controlSourceROIP {
+		cfg.detectALSACard()
+	}
+}
+
+// prepareSoundCard detects the sound card and sets its levels. runHeadset does both
+// itself, each time that it opens the card.
+func (cfg *CommsConfig) prepareSoundCard() {
+	if cfg.headsetOptional() {
+		return
+	}
+
+	cfg.detectCardAtStart()
+	cfg.applyMixerStartup(nil)
+}
+
+// prepareRoapi gets the access token ready if devices need one, or says why ROAPI does not
+// run although it is turned on. If the token fails, comms runs all the same, and the RPC
+// refuses devices.
+func (cfg *CommsConfig) prepareRoapi() {
+	if !cfg.roapiActive() {
+		if cfg.RoapiEnable {
+			cfg.Log.Warn().Str("control_source", cfg.ControlSource).Bool("bluetooth_ptt", cfg.EnableBluetoothPtt).
+				Msg("comms: Radio over API is on, but it does not work with this control source")
+		}
+
+		return
+	}
+
+	if cfg.RoapiPrepare == nil {
+		return
+	}
+
+	if err := cfg.RoapiPrepare(); err != nil {
+		cfg.Log.Error().Err(err).
+			Msg("comms: the access token for Radio over API could not be prepared; devices are refused")
+	}
+}
+
+// restoreTalkgroup turns on the talk group that was saved for ROAPI, and no other. It is
+// not a selection: it sends no event, so it is neither announced nor saved. Without a saved
+// one, or when this node does not have it, everything stays as the ports were built.
+func (cfg *CommsConfig) restoreTalkgroup(rt *CommsRuntime) {
+	if cfg.RoapiTalkgroup == 0 {
+		return
+	}
+
+	saved, err := rt.talkGroupIndex(cfg.RoapiTalkgroup)
+	if err != nil {
+		cfg.Log.Warn().Err(err).Msg("comms: the talk group saved for Radio over API does not exist on this node")
+
+		return
+	}
+
+	for i, pc := range rt.Ports {
+		pc.SendEnabled.Store(i == saved)
+		pc.ReceiveEnabled.Store(i == saved)
+	}
+}
+
+// talkgroupSettleTime is how long a talk group stays selected before it is saved. It spares
+// the flash while a rotary switch is turned.
+const talkgroupSettleTime = 3 * time.Second
+
+// saveSelections saves the talk groups that are selected from now on, if ROAPI is active,
+// so that the node comes back with the last one. Called after seedActiveChannel, whose event
+// is no selection. The returned function ends that: it saves the last selection and has
+// SelectTalkGroup refuse every later one.
+func (cfg *CommsConfig) saveSelections(rt *CommsRuntime) (stop func()) {
+	if !cfg.roapiActive() || cfg.SaveRoapiTalkgroup == nil {
+		return func() {}
+	}
+
+	// One slot for the newest selection. The ones before it need not be saved.
+	selected := make(chan int, 1)
+
+	// Whoever selects holds selectMu during the call, so this must not wait for the file.
+	// It also means one call at a time, so the slot that was emptied is still empty.
+	listener := rt.Events.Add(func(ev talkgroup.Event) {
+		if ev.Kind != talkgroup.KindSelected {
+			return
+		}
+
+		select {
+		case <-selected:
+		default:
+		}
+
+		selected <- ev.Channel
+	})
+
+	var saving sync.WaitGroup
+
+	saving.Go(func() { cfg.saveTalkgroups(selected) })
+
+	return func() {
+		// With selectMu held no selection is under way.
+		rt.selectMu.Lock()
+		rt.selectionsEnded = true
+		rt.Events.Remove(listener)
+		close(selected)
+		rt.selectMu.Unlock()
+
+		saving.Wait()
+	}
+}
+
+// saveTalkgroups writes the latest talk group from selected once no other has come for
+// talkgroupSettleTime, and when selected is closed. It writes none that the file holds
+// already.
+func (cfg *CommsConfig) saveTalkgroups(selected <-chan int) {
+	saved := cfg.RoapiTalkgroup
+	latest := saved
+
+	save := func() {
+		if latest == saved {
+			return
+		}
+
+		if err := cfg.SaveRoapiTalkgroup(latest); err != nil {
+			cfg.Log.Warn().Err(err).Int("talkgroup", latest).
+				Msg("comms: the talk group for Radio over API was not saved")
+
+			return
+		}
+
+		saved = latest
+	}
+
+	var settled <-chan time.Time
+
+	for {
+		select {
+		case group, ok := <-selected:
+			if !ok {
+				save()
+
+				return
+			}
+
+			latest = group
+			settled = time.After(talkgroupSettleTime)
+		case <-settled:
+			save()
+		}
+	}
 }
 
 // seedActiveChannel derives the boot-time active talk group from the
@@ -357,12 +553,12 @@ func (cfg *CommsConfig) seedActiveChannel(rt *CommsRuntime) {
 
 // startAnnouncer wires the announcement player to the event registry.
 // Best-effort: clip decode failure logs and disables announcements
-// (mirroring the audio-init posture). Web mode is skipped — the browser
-// owns the speaker; it gets the event stream instead. The registry
-// listener is never removed: registry and player share the runtime's
-// lifetime, and Run exits with ctx.
+// (mirroring the audio-init posture). Skipped without local audio: in web mode
+// the browser owns the speaker and gets the event stream instead, and with the
+// none source there is no speaker. The registry listener is never removed:
+// registry and player share the runtime's lifetime, and Run exits with ctx.
 func (cfg *CommsConfig) startAnnouncer(ctx context.Context, rt *CommsRuntime) {
-	if rt.WebBridge != nil {
+	if !cfg.hasLocalAudio() {
 		return
 	}
 
@@ -431,6 +627,60 @@ func (cfg *CommsConfig) startVLMFaultMonitor(ctx context.Context, svc *Service) 
 	}
 }
 
+// startLinkWatch builds the mesh link watcher into rt.Link. It leaves
+// rt.Link nil when no probe is wired, which keeps PTT and cues exactly as
+// they were before link alerts. The watcher goroutine is started by Run.
+//
+// Must run before SetDefault publishes the Service, so RPC handlers and
+// the bridge poll never observe rt.Link being written. That is safe ahead
+// of initAudioIO and startAnnouncer because OnRestored resolves
+// rt.Announcer and rt.WebBridge when it fires, not here, and both are set
+// before Run starts the watcher goroutine. In web mode the device stays
+// silent and the bridge relays the cue to browsers by polling
+// RestoredCues.
+//
+// Busy, LastRemoteRx and OnRestored run on the watcher goroutine. Busy and
+// LastRemoteRx read only atomics; OnRestored (playRestoredCue) hands off to the
+// announcer or queues one beep frame, and neither blocks.
+func (cfg *CommsConfig) startLinkWatch(rt *CommsRuntime) {
+	rt.Link = linkwatch.New(cfg.Log, linkwatch.Deps{
+		Probe:        cfg.LinkProbe.Counts,
+		Refresh:      cfg.LinkProbe.Refresh,
+		Settings:     cfg.linkSettings,
+		LastRemoteRx: rt.lastRemoteRx,
+		Busy: func() bool {
+			return rt.Broadcasting.Load() || cfg.isReceivingRemote(rt)
+		},
+		OnRestored: func() { cfg.playRestoredCue(rt) },
+		Now:        cfg.linkNow,
+	})
+}
+
+// playRestoredCue plays the link-restored cue on the local speaker. A node
+// without one stays silent; in web mode the bridge relays the cue to browsers.
+func (cfg *CommsConfig) playRestoredCue(rt *CommsRuntime) {
+	if cfg.hasLocalAudio() && rt.WebBridge == nil {
+		cfg.playCue(rt, announce.CueLinkRestored)
+	}
+}
+
+// lastRemoteRx returns the newest peer RTP arrival across every port, muted
+// or not, or the zero time when no port has ever received one. Lock-free: the
+// stamps are atomics.
+func (rt *CommsRuntime) lastRemoteRx() time.Time {
+	var newest int64
+
+	for _, pc := range rt.Ports {
+		newest = max(newest, pc.RxGate.LastUnixNano(), pc.mutedRxAt.Load())
+	}
+
+	if newest == 0 {
+		return time.Time{}
+	}
+
+	return time.Unix(0, newest)
+}
+
 // startGPIOSelector launches the hardware talk group selector when the
 // board wires one (Raven) and the operator has not disabled it.
 // Best-effort: an open failure (driver quirk, permissions) logs and
@@ -487,6 +737,24 @@ func (s *Service) forwardSelections(events <-chan int, log zerolog.Logger) {
 	log.Debug().Msg("comms: GPIO selection forwarder stopped")
 }
 
+// buildSourceAndAudio builds the PTT source and opens the sound card or, in web mode,
+// the bridge to the browser. runHeadset does this itself, again and again; there is no
+// source then.
+func (cfg *CommsConfig) buildSourceAndAudio(ctx context.Context, rt *CommsRuntime) (control.EventSource, error) {
+	if cfg.headsetOptional() {
+		return nil, nil
+	}
+
+	src, err := cfg.buildEventSource(rt)
+	if err != nil {
+		return nil, fmt.Errorf("comms: failed to build event source: %w", err)
+	}
+
+	rt.audioCleanup = cfg.initAudioIO(ctx, rt)
+
+	return src, nil
+}
+
 // Start initializes all comms subsystems and blocks until ctx is canceled.
 // Returns nil on clean shutdown, or an error if initialization fails.
 // The caller is responsible for canceling ctx to stop the subsystem.
@@ -497,15 +765,18 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
 		return nil
 	}
 
-	cfg.applyDefaults()
-
-	if cfg.ControlSource != controlSourceWeb {
-		if cfg.ControlSource == defaultCtrlSrc || cfg.ControlSource == controlSourceROIP {
-			control.DetectAndSetALSACard(cfg.Log)
-		}
+	if err := cfg.Validate(); err != nil {
+		return err
 	}
 
-	cfg.applyMixerStartup()
+	cfg.applyDefaults()
+
+	if err := cfg.validateBluetoothStartup(); err != nil {
+		return err
+	}
+
+	cfg.prepareRoapi()
+	cfg.prepareSoundCard()
 
 	switch {
 	case cfg.Trace:
@@ -581,8 +852,11 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
 	// source is built so anything that depends on the live runtime can
 	// observe it as soon as Run starts.
 	svc := &Service{Cfg: cfg, Rt: rt}
+	stopSaving := func() {} // the talk group for ROAPI
 
 	defer func() {
+		rt.stopRoapi()
+
 		for _, pc := range rt.Ports {
 			if pc.Receiver != nil {
 				_ = pc.Receiver.Close()
@@ -596,20 +870,31 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
 		}
 
 		SetDefault(nil)
+		stopSaving() // last, because a talk group can be selected until now
 	}()
 
-	SetDefault(svc)
+	// ── link watch ────────────────────────────────────────────────────────
+	// Before SetDefault, so RPC handlers and the bridge poll never observe
+	// rt.Link being written. Run starts the watcher goroutine.
+	cfg.startLinkWatch(rt)
 
-	cfg.seedActiveChannel(rt)
-
-	// ── event source ───────────────────────────────────────────────────────
-	src, srcErr := cfg.buildEventSource(rt)
-	if srcErr != nil {
-		return fmt.Errorf("comms: failed to build event source: %w", srcErr)
+	// ── ROAPI ─────────────────────────────────────────────────────────────
+	// Before SetDefault for the same reason. Run runs the engine.
+	if roapiErr := cfg.setUpRoapi(rt); roapiErr != nil {
+		return roapiErr
 	}
 
-	// ── audio I/O ─────────────────────────────────────────────────────────
-	rt.audioCleanup = cfg.initAudioIO(ctx, rt)
+	// Before SetDefault as well, because a talk group can be selected from then on.
+	cfg.seedActiveChannel(rt)
+	stopSaving = cfg.saveSelections(rt)
+
+	cfg.publish(svc)
+
+	// ── event source and audio I/O ────────────────────────────────────────
+	src, srcErr := cfg.buildSourceAndAudio(ctx, rt)
+	if srcErr != nil {
+		return srcErr
+	}
 
 	defer func() {
 		if rt.audioCleanup != nil {
@@ -641,6 +926,32 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
 	cfg.Run(ctx, rt, src)
 
 	cfg.Log.Info().Msg("comms: subsystem stopped")
+
+	return nil
+}
+
+// publish makes svc available through publishFn when set (test seam), falling back to
+// SetDefault.
+func (cfg *CommsConfig) publish(svc *Service) {
+	if cfg.publishFn != nil {
+		cfg.publishFn(svc)
+
+		return
+	}
+
+	SetDefault(svc)
+}
+
+func (cfg *CommsConfig) validateBluetoothStartup() error {
+	if !cfg.bluetoothConnectionAllowed() {
+		return ErrBluetoothDisabled
+	}
+
+	if cfg.ControlSource == controlSourceBS22 {
+		if _, err := cfg.selectedBluetoothAudioSpec(); err != nil {
+			return err
+		}
+	}
 
 	return nil
 }

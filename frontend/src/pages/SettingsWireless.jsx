@@ -105,6 +105,7 @@ function settingsEqual(a, b) {
     a.channel === b.channel &&
     a.bandwidth === b.bandwidth &&
     a.txPower === b.txPower &&
+    a.linkDistanceMeters === b.linkDistanceMeters &&
     (a.country ?? '') === (b.country ?? '') &&
     a.encryption === b.encryption &&
     (a.disabled ?? false) === (b.disabled ?? false) &&
@@ -250,6 +251,7 @@ function RadioCard({ radio, prefill, reloadKey = 0, onCardChange, halowMeshId = 
   // prefill.nonce) never re-clobbers the field with the scanned value.
   const appliedPrefillNonceRef = useRef(null);
 
+  const [showAckInfo, setShowAckInfo] = useState(false);
   const isS1G = radio.band === BAND_S1G;
 
   const loadCard = useCallback(async () => {
@@ -293,6 +295,11 @@ function RadioCard({ radio, prefill, reloadKey = 0, onCardChange, halowMeshId = 
     // eslint-disable-next-line react-hooks/set-state-in-effect
     loadCard();
   }, [loadCard]);
+  useEffect(() => {
+    if (!success) return;
+    const timer = setTimeout(loadCard, 2000);
+    return () => clearTimeout(timer);
+  }, [success, loadCard]);
   useEffect(() => {
     // Fetch-on-expand: load clients/peers when the card opens.
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -379,13 +386,14 @@ function RadioCard({ radio, prefill, reloadKey = 0, onCardChange, halowMeshId = 
       if (payload.meshRssiThreshold == null || payload.meshRssiThreshold === original?.meshRssiThreshold) {
         delete payload.meshRssiThreshold;
       }
-      const resp = await wifiClient.updateRadioSettings({
-        radioName: radio.name,
-        settings: payload,
-      });
+      if (payload.ackTimeoutAdjust === original?.ackTimeoutAdjust) delete payload.ackTimeoutAdjust;
+      const distanceChanged = draft.linkDistanceMeters !== original?.linkDistanceMeters;
+      if (!distanceChanged) delete payload.linkDistanceMeters;
+      const distanceOnly = distanceChanged && settingsEqual(original, { ...draft, linkDistanceMeters: original?.linkDistanceMeters });
+      const changes = distanceOnly ? { linkDistanceMeters: draft.linkDistanceMeters } : { settings: payload };
+      const resp = await wifiClient.updateRadioSettings({ radioName: radio.name, ...changes });
       if (resp.success === false) throw new Error(resp.message || 'Update failed');
       setSuccess('Settings saved. Wireless is restarting; your connection may drop if you are on this radio.');
-      setTimeout(() => loadCard(), 2000);
     } catch (e) {
       setError('Save failed: ' + e.message);
     } finally {
@@ -422,6 +430,11 @@ function RadioCard({ radio, prefill, reloadKey = 0, onCardChange, halowMeshId = 
   const enabled = !(draft?.disabled ?? false);
   const mesh = isMeshMode(draft?.mode);
   const showFloor = mesh && !isS1G;
+  const showAck = isS1G && original?.ackTimeoutAdjust != null;
+  const distance = draft?.linkDistanceMeters;
+  const validDistance = Number.isInteger(distance) && distance > 0 && distance <= 0xffffffff;
+  const invalidDistance = showAck && distance !== original?.linkDistanceMeters && !validDistance;
+  const estimate = validDistance ? 60 + Math.ceil(distance / 150) : null;
   const floorOptions = meshRssiOptions(draft?.meshRssiThreshold);
   const passwordHint = mesh && !isS1G && halowMeshId && !isMeshMode(original?.mode)
     ? '(HaLow mesh password)'
@@ -559,6 +572,39 @@ function RadioCard({ radio, prefill, reloadKey = 0, onCardChange, halowMeshId = 
             />
           </div>
 
+          {showAck && (
+            <div className="lat-field">
+              <div>
+                <label htmlFor={`distance-${radio.name}`}>Link distance (meters)</label>{' '}
+                <button type="button" className="lat-btn ghost ack-info"
+                  aria-label="About link distance" aria-expanded={showAckInfo}
+                  aria-controls={`distance-help-${radio.name}`} onClick={() => setShowAckInfo(v => !v)}>
+                  ⓘ
+                </button>
+              </div>
+              <input id={`distance-${radio.name}`} className="lat-input" type="number"
+                min="1" max="4294967295" step="1" placeholder="e.g. 20000"
+                value={Number.isFinite(distance) ? distance : ''} aria-invalid={invalidDistance}
+                aria-describedby={`distance-hint-${radio.name}`}
+                onChange={e => update('linkDistanceMeters', e.target.value === '' && original?.linkDistanceMeters == null
+                  ? undefined : e.target.valueAsNumber)} />
+              <span className="hint" id={`distance-hint-${radio.name}`}>
+                Set this to the maximum range between any two directly connected radios.
+              </span>
+              {invalidDistance && <span className="hint">Enter a positive whole number of meters.</span>}
+              <output className="hint" aria-live="polite">
+                {estimate != null ? `Estimated ACK adjustment: ${estimate} µs` : `Configured ACK adjustment: ${original.ackTimeoutAdjust} µs`}
+              </output>
+              <div className="hint" id={`distance-help-${radio.name}`} hidden={!showAckInfo}>
+                Set both ends of the link to the same distance in meters. In a mesh, use the maximum
+                planned single-hop distance on every radio. The default is 6,000 m (100 µs).
+                The estimate starts at 60 µs and adds
+                about 6.67 µs per kilometer for round-trip travel. For example, 5,000 m gives
+                94 µs and 20,000 m gives 194 µs. Check retries and throughput on the actual link.
+              </div>
+            </div>
+          )}
+
           {showFloor && (
             <div className="lat-field">
               <label>Peer admission floor</label>
@@ -582,7 +628,7 @@ function RadioCard({ radio, prefill, reloadKey = 0, onCardChange, halowMeshId = 
 
       {dirty && (
         <div className="actions-row">
-          <button type="button" className="lat-btn primary" onClick={save} disabled={saving}>
+          <button type="button" className="lat-btn primary" onClick={save} disabled={saving || invalidDistance}>
             {saving ? 'Saving…' : 'Save'}
           </button>
           <button type="button" className="lat-btn ghost" onClick={cancel} disabled={saving}>

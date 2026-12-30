@@ -1709,6 +1709,73 @@ func TestUpdateRadioSettings_MeshModeSetsMeshFwdingZero(t *testing.T) {
 	}
 }
 
+func TestUpdateRadioSettings_SynchronizesHaLowMeshForwarding(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		radio      string
+		mode       wificonfigv1.WifiMode
+		standalone bool
+		mixed      bool
+		noMesh11sd bool
+		wantGlobal string
+		wantIface  string
+	}{
+		{name: "explicit mesh", radio: "radio3", mode: wificonfigv1.WifiMode_WIFI_MODE_MESH, wantGlobal: "0", wantIface: "0"},
+		{name: "channel only", radio: "radio3", wantGlobal: "0", wantIface: "0"},
+		{name: "mixed HaLow meshes", radio: "radio3", mixed: true, wantGlobal: "1", wantIface: "0"},
+		{name: "standalone HaLow", radio: "radio3", standalone: true, wantGlobal: "1", wantIface: "1"},
+		{name: "mesh11sd absent", radio: "radio3", noMesh11sd: true, wantIface: "0"},
+		{name: "non-HaLow mesh", radio: "radio2", mode: wificonfigv1.WifiMode_WIFI_MODE_MESH, wantGlobal: "1", wantIface: "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newTestWifiConfigService(t)
+			reader := svc.ConfigReader
+
+			if !tc.noMesh11sd {
+				require.NoError(t, reader.SetType("mesh11sd", "mesh_params", "mesh_fwding", uci.TypeOption, "1"))
+				require.NoError(t, reader.SetType("mesh11sd", "mesh_params", "mesh_ttl", uci.TypeOption, "31"))
+			}
+
+			if tc.standalone {
+				// A batmesh name alone is not a BATMAN hard interface.
+				require.NoError(t, reader.SetType("network", "batmesh0", "proto", uci.TypeOption, "static"))
+			}
+
+			if tc.mixed {
+				require.NoError(t, reader.AddSection("wireless", "radio4", "wifi-device"))
+				require.NoError(t, reader.SetType("wireless", "radio4", "band", uci.TypeOption, "s1g"))
+				require.NoError(t, reader.AddSection("wireless", "standalone", "wifi-iface"))
+				require.NoError(t, reader.SetType("wireless", "standalone", "device", uci.TypeOption, "radio4"))
+				require.NoError(t, reader.SetType("wireless", "standalone", "mode", uci.TypeOption, "mesh"))
+				require.NoError(t, reader.SetType("wireless", "standalone", "network", uci.TypeOption, "native_mesh"))
+			}
+
+			iface := "default_" + tc.radio
+			require.NoError(t, reader.SetType("wireless", iface, "mesh_fwding", uci.TypeOption, "1"))
+
+			resp, err := svc.UpdateRadioSettings(context.Background(), &wificonfigv1.UpdateRadioSettingsRequest{
+				RadioName: tc.radio,
+				Settings:  &wificonfigv1.RadioSettings{Channel: "6", Mode: tc.mode},
+			})
+			require.NoError(t, err)
+			require.True(t, resp.GetSuccess(), resp.GetMessage())
+
+			global, ok := reader.Get("mesh11sd", "mesh_params", "mesh_fwding")
+			if tc.noMesh11sd {
+				assert.False(t, ok)
+			} else {
+				assert.Equal(t, []string{tc.wantGlobal}, global)
+
+				ttl, _ := reader.Get("mesh11sd", "mesh_params", "mesh_ttl")
+				assert.Equal(t, []string{"31"}, ttl)
+			}
+
+			wireless, _ := reader.Get("wireless", iface, "mesh_fwding")
+			assert.Equal(t, []string{tc.wantIface}, wireless)
+		})
+	}
+}
+
 func TestUpdateRadioSettings_NonMeshModeLeavesMeshFwdingAlone(t *testing.T) {
 	reader := newWifiConfigMockReader()
 	svc := newTestWifiConfigService(t)
@@ -2768,4 +2835,122 @@ func TestUpdateRadioSettings_MeshKeyBorrowing_LeavesOtherCasesAlone(t *testing.T
 			assert.Equal(t, []string{tc.wantKey}, key)
 		})
 	}
+}
+
+func TestRadioSettingsAckTimeout(t *testing.T) {
+	svc := newTestWifiConfigService(t)
+	ctx := context.Background()
+	get := &wificonfigv1.GetRadioSettingsRequest{RadioName: "radio3"}
+	resp, err := svc.GetRadioSettings(ctx, get)
+	require.NoError(t, err)
+	require.Equal(t, uint32(100), resp.GetSettings().GetAckTimeoutAdjust())
+	require.Equal(t, uint32(6000), resp.GetSettings().GetLinkDistanceMeters())
+
+	update := &wificonfigv1.UpdateRadioSettingsRequest{RadioName: "radio3", Settings: resp.GetSettings()}
+	update.Settings.LinkDistanceMeters = nil // Legacy clients send only the raw timeout.
+
+	for _, value := range []*uint32{proto.Uint32(180), nil} {
+		update.Settings.AckTimeoutAdjust = value
+		saved, err := svc.UpdateRadioSettings(ctx, update)
+		require.NoError(t, err)
+		require.True(t, saved.GetSuccess(), saved.GetMessage())
+	}
+
+	resp, err = svc.GetRadioSettings(ctx, get)
+	require.NoError(t, err)
+	require.Equal(t, uint32(180), resp.GetSettings().GetAckTimeoutAdjust())
+}
+
+func TestLinkDistanceStoresMetersAndEstimatedTimeout(t *testing.T) {
+	svc := newTestWifiConfigService(t)
+	ctx := context.Background()
+
+	for meters, want := range map[uint32]uint32{1: 61, 300: 62, 600: 64, 5000: 94, 6000: 100, 13500: 150, 20000: 194, 4294967295: 28633176} {
+		req := &wificonfigv1.UpdateRadioSettingsRequest{RadioName: "radio3", LinkDistanceMeters: proto.Uint32(meters)}
+		saved, err := svc.UpdateRadioSettings(ctx, req)
+		require.NoError(t, err)
+		require.True(t, saved.GetSuccess())
+
+		read, err := svc.GetRadioSettings(ctx, &wificonfigv1.GetRadioSettingsRequest{RadioName: "radio3"})
+		require.NoError(t, err)
+		require.Equal(t, meters, read.GetSettings().GetLinkDistanceMeters())
+		require.Equal(t, want, read.GetSettings().GetAckTimeoutAdjust())
+	}
+}
+
+func TestRadioSettingsRejectInvalidLinkTiming(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		radio    string
+		distance *uint32
+		settings *wificonfigv1.RadioSettings
+	}{
+		{"zero distance", "radio3", proto.Uint32(0), nil},
+		{"distance on non-Morse radio", "radio2", proto.Uint32(300), nil},
+		{"ambiguous update", "radio3", proto.Uint32(300), &wificonfigv1.RadioSettings{Channel: "42"}},
+		{"zero distance in settings", "radio3", nil, &wificonfigv1.RadioSettings{LinkDistanceMeters: proto.Uint32(0)}},
+		{"manual timeout on non-Morse radio", "radio2", nil, &wificonfigv1.RadioSettings{AckTimeoutAdjust: proto.Uint32(100)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newTestWifiConfigService(t)
+			reader := newWifiConfigMockReader()
+			svc.ConfigReader = reader
+			_, err := svc.UpdateRadioSettings(t.Context(), &wificonfigv1.UpdateRadioSettingsRequest{
+				RadioName: tc.radio, LinkDistanceMeters: tc.distance, Settings: tc.settings,
+			})
+			require.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(err))
+			require.False(t, reader.commitCalled)
+		})
+	}
+}
+
+func TestRadioSettingsLinkDistanceWithOtherChanges(t *testing.T) {
+	svc := newTestWifiConfigService(t)
+	reader := newWifiConfigMockReader()
+	svc.ConfigReader = reader
+	req := &wificonfigv1.UpdateRadioSettingsRequest{RadioName: "radio3", Settings: &wificonfigv1.RadioSettings{
+		Channel: "28", LinkDistanceMeters: proto.Uint32(5000), AckTimeoutAdjust: proto.Uint32(100),
+	}}
+	resp, err := svc.UpdateRadioSettings(t.Context(), req)
+	require.NoError(t, err)
+	require.True(t, resp.GetSuccess(), resp.GetMessage())
+
+	for option, want := range map[string]string{"channel": "28", "link_distance_meters": "5000", "ack_timeout_adjust": "94"} {
+		got, ok := reader.Get("wireless", "radio3", option)
+		require.True(t, ok)
+		require.Equal(t, []string{want}, got)
+	}
+
+	req.Settings.LinkDistanceMeters = nil
+	resp, err = svc.UpdateRadioSettings(t.Context(), req)
+	require.NoError(t, err)
+	require.True(t, resp.GetSuccess(), resp.GetMessage())
+
+	_, ok := reader.Get("wireless", "radio3", "link_distance_meters")
+	require.False(t, ok)
+	read, err := svc.GetRadioSettings(t.Context(), &wificonfigv1.GetRadioSettingsRequest{RadioName: "radio3"})
+	require.NoError(t, err)
+	require.Nil(t, read.GetSettings().LinkDistanceMeters)
+	require.Equal(t, uint32(100), read.GetSettings().GetAckTimeoutAdjust())
+}
+
+func TestRadioSettingsMalformedStoredTimeout(t *testing.T) {
+	svc := newTestWifiConfigService(t)
+	reader := newWifiConfigMockReader()
+	svc.ConfigReader = reader
+	require.NoError(t, reader.SetType("wireless", "radio3", "ack_timeout_adjust", uci.TypeOption, "invalid"))
+	_, err := svc.GetRadioSettings(t.Context(), &wificonfigv1.GetRadioSettingsRequest{RadioName: "radio3"})
+	require.Equal(t, connect.CodeFailedPrecondition, connect.CodeOf(err))
+}
+
+func TestLinkDistanceWriteFailure(t *testing.T) {
+	svc := newTestWifiConfigService(t)
+	reader := newWifiConfigMockReader()
+	reader.setTypeError = errors.New("wireless config is read-only")
+	svc.ConfigReader = reader
+	resp, err := svc.UpdateRadioSettings(t.Context(), &wificonfigv1.UpdateRadioSettingsRequest{RadioName: "radio3", LinkDistanceMeters: proto.Uint32(300)})
+	require.NoError(t, err)
+	require.False(t, resp.GetSuccess())
+	require.Contains(t, resp.GetMessage(), reader.setTypeError.Error())
+	require.False(t, reader.commitCalled)
 }
