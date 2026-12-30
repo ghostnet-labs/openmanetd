@@ -327,7 +327,7 @@ func (s *Server) handleSystemLogs(w http.ResponseWriter, r *http.Request) {
 		start = len(allLines) - numLines
 	}
 
-	entries := make([]logEntry, 0, numLines)
+	entries := make([]logEntry, 0, len(allLines)-start)
 
 	for _, l := range allLines[start:] {
 		if l != "" {

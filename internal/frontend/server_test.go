@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -659,5 +661,25 @@ func TestHandler_WebSocketOriginPolicy(t *testing.T) {
 			require.NotNil(t, resp)
 			assert.Equal(t, tt.wantStatus, resp.StatusCode)
 		})
+	}
+}
+
+// A request for more log lines than exist takes only the memory for those that do.
+func TestSystemLogs_MoreLinesThanExist(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "logread"), []byte("#!/bin/sh\necho one\necho two\n"), 0o755))
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+
+	for _, lines := range []string{"1", "9223372036854775807"} {
+		w := httptest.NewRecorder()
+		newTestServer().handleSystemLogs(w, httptest.NewRequest(http.MethodGet, "/api/system/logs?lines="+lines, http.NoBody))
+
+		want := `[{"line":"one"},{"line":"two"}]`
+		if lines == "1" {
+			want = `[{"line":"two"}]`
+		}
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.JSONEq(t, want, w.Body.String())
 	}
 }
