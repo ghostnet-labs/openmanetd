@@ -690,6 +690,7 @@ func TestPersist_NobodySeesHalfAChange(t *testing.T) {
 					return
 				default:
 					do()
+					runtime.Gosched() // on one CPU the saves would hardly get a turn
 				}
 			}
 		})
