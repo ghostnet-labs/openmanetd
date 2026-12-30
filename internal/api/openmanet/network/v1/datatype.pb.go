@@ -29,43 +29,35 @@ type DataType int32
 
 const (
 	DataType_DATA_TYPE_UNSPECIFIED DataType = 0
-	//
-	//Gateway data type
+	// Gateway data type
 	DataType_DATA_TYPE_GATEWAY DataType = 100
-	//
-	//Address Reservation data type
+	// Address Reservation data type
 	//
 	// Deprecated: Marked as deprecated in openmanet/network/v1/datatype.proto.
 	DataType_DATA_TYPE_ADDRESS_RESERVATION DataType = 101
-	//
-	//Node data type
+	// Node data type
 	DataType_DATA_TYPE_NODE DataType = 102
-	//
-	//Mesh neighbors data type. Published by every node every 15 s.
-	//Payload: openmanet.network.v1.MeshNeighbors (see mesh_neighbors.proto).
-	//Consumed by the serving node's mesh topology handler to classify
-	//vxlan0-reached peers into the physical mesh of whichever publisher
-	//hears them on a non-vxlan interface.
+	// Mesh neighbors data type. Published by every node every 15 s.
+	// Payload: openmanet.network.v1.MeshNeighbors (see mesh_neighbors.proto).
+	// Consumed by the serving node's mesh topology handler to classify
+	// vxlan0-reached peers into the physical mesh of whichever publisher
+	// hears them on a non-vxlan interface.
 	DataType_DATA_TYPE_MESH_NEIGHBORS DataType = 103
-	//
-	//Channel migration data type. Each node republishes a bundle of its
-	//latest channel-migration messages (signed plans, acks, adverts).
-	//Payload: openmanetd internal/chanmig/platform bundle, record version 1.
+	// Channel migration data type. Each node republishes a bundle of its
+	// latest channel-migration messages (signed plans, acks, adverts).
+	// Payload: openmanetd internal/chanmig/platform bundle, record version 1.
 	DataType_DATA_TYPE_CHANNEL_MIGRATION DataType = 104
-	//
-	//Jamming detection data type. Each node publishes its latest channel
-	//readings and open jamming episodes every 10 s.
-	//Payload: openmanet.jamdetect.v1.JamReport (see jamdetect.proto).
+	// Jamming detection data type. Each node publishes its latest channel
+	// readings and open jamming episodes every 10 s.
+	// Payload: openmanet.jamdetect.v1.JamReport (see jamdetect.proto).
 	DataType_DATA_TYPE_JAM_REPORT DataType = 105
-	//
-	//Weather data type. A node with a weather sensor wired to it publishes
-	//its latest reading every 30 s.
-	//Payload: openmanet.weather.v1.WeatherReport (see weather.proto).
+	// Weather data type. A node with a weather sensor wired to it publishes
+	// its latest reading every 30 s.
+	// Payload: openmanet.weather.v1.WeatherReport (see weather.proto).
 	DataType_DATA_TYPE_WEATHER DataType = 106
-	//
-	//Coverage map data type. Each node publishes its coverage grid (how
-	//well it heard the mesh at each spot it has been) every 5 minutes.
-	//Payload: openmanet.coverage.v1.CoverageReport (see coverage.proto).
+	// Coverage map data type. Each node publishes its coverage grid (how
+	// well it heard the mesh at each spot it has been) every 5 minutes.
+	// Payload: openmanet.coverage.v1.CoverageReport (see coverage.proto).
 	DataType_DATA_TYPE_COVERAGE DataType = 107
 )
 
