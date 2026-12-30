@@ -31,6 +31,11 @@ func (m *CommsManager) UseBench(b Bench) {
 		cfg.eventSourceFn = func(zerolog.Logger) (control.EventSource, error) { return b.Button() }
 		cfg.detectALSACardFn = b.FindCard
 		cfg.startStreamsFn = b.OpenSound
+
+		if cfg.ControlSource == defaultCtrlSrc {
+			cfg.binder = newFakeAudioBinder(true, 1) // Button and FindCard say whether it is plugged in
+		}
+
 		cfg.gpioSelectorSupportedFn = func() bool {
 			b.Connect(Default().Rt)
 
