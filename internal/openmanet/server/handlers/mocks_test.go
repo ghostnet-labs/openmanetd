@@ -12,13 +12,17 @@ import (
 	"time"
 
 	"github.com/digineo/go-uci/v2"
+	"github.com/godbus/dbus/v5"
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/mdlayher/wifi"
 	coveragev1 "github.com/openmanet/openmanetd/internal/api/openmanet/coverage/v1"
 	weatherv1 "github.com/openmanet/openmanetd/internal/api/openmanet/weather/v1"
 	"github.com/openmanet/openmanetd/internal/blos"
+	"github.com/openmanet/openmanetd/internal/bluetooth"
 	"github.com/openmanet/openmanetd/internal/chanmig"
+	"github.com/openmanet/openmanetd/internal/comms"
 	"github.com/openmanet/openmanetd/internal/comms/control/alsa"
+	"github.com/openmanet/openmanetd/internal/comms/linkwatch"
 	"github.com/openmanet/openmanetd/internal/config"
 	"github.com/openmanet/openmanetd/internal/database/models"
 	"github.com/openmanet/openmanetd/internal/gpsd"
@@ -212,6 +216,7 @@ type fakeCommsManager struct {
 	mu           sync.Mutex
 	running      bool
 	enableErr    error
+	onDisable    func() // runs once, during the next Disable
 	enableCalls  int
 	disableCalls int
 }
@@ -232,11 +237,25 @@ func (f *fakeCommsManager) Enable() error {
 }
 
 func (f *fakeCommsManager) Disable() {
+	if stop := f.takeOnDisable(); stop != nil {
+		stop()
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.disableCalls++
 	f.running = false
+}
+
+func (f *fakeCommsManager) takeOnDisable() func() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	stop := f.onDisable
+	f.onDisable = nil
+
+	return stop
 }
 
 func (f *fakeCommsManager) IsRunning() bool {
@@ -245,6 +264,8 @@ func (f *fakeCommsManager) IsRunning() bool {
 
 	return f.running
 }
+
+func (f *fakeCommsManager) State() comms.State { return comms.StateOff }
 
 func (f *fakeCommsManager) getEnableCalls() int {
 	f.mu.Lock()
@@ -400,6 +421,48 @@ func (f *fakeAudioMixer) getApplyCalls() []alsa.Update {
 	copy(out, f.applyCalls)
 
 	return out
+}
+
+// ── fakeLinkProbe ─────────────────────────────────────────────────────────
+
+// fakeLinkProbe drives a linkwatch.Watcher in handler tests: probe reports a
+// settable neighbour count and now is a settable clock for Deps.Now.
+type fakeLinkProbe struct {
+	mu        sync.Mutex // protects the fields below
+	t         time.Time
+	neighbors int
+}
+
+func newFakeLinkProbe() *fakeLinkProbe {
+	return &fakeLinkProbe{t: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
+}
+
+func (f *fakeLinkProbe) probe(time.Duration) (linkwatch.Counts, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return linkwatch.Counts{Neighbors: f.neighbors, Reachable: f.neighbors}, nil
+}
+
+func (f *fakeLinkProbe) now() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.t
+}
+
+func (f *fakeLinkProbe) advance(d time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.t = f.t.Add(d)
+}
+
+func (f *fakeLinkProbe) setNeighbors(n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.neighbors = n
 }
 
 // ── in-memory SQLite DB helper ───────────────────────────────────────────────
@@ -1119,6 +1182,8 @@ func (f *fakeScannerConfigStore) getPersisted() []config.ScannerSettings {
 type diskWirelessReader struct{ uci.Tree }
 
 func (r *diskWirelessReader) ReloadConfig() error {
+	r.Revert("mesh11sd")
+
 	if err := r.LoadConfig("wireless", true); err != nil {
 		return fmt.Errorf("reload wireless fixture: %w", err)
 	}
@@ -1230,4 +1295,51 @@ func (f *fakeCoverageMap) getCalls() int {
 	defer f.mu.Unlock()
 
 	return f.calls
+}
+
+type fakeBluetoothManager struct {
+	mu     sync.Mutex
+	status bluetooth.Status
+	calls  []string
+	err    error
+}
+
+func (f *fakeBluetoothManager) recordBluetooth(action string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.calls = append(f.calls, action)
+
+	return f.err
+}
+func (f *fakeBluetoothManager) Status(context.Context) (bluetooth.Status, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.status, f.err
+}
+func (f *fakeBluetoothManager) Begin(_ context.Context, path dbus.ObjectPath) error {
+	return f.recordBluetooth("begin:" + string(path))
+}
+func (f *fakeBluetoothManager) Discover(_ context.Context, d time.Duration) error {
+	return f.recordBluetooth("discover:" + d.String())
+}
+func (f *fakeBluetoothManager) Connect(_ context.Context, path dbus.ObjectPath) error {
+	return f.recordBluetooth("connect:" + string(path))
+}
+func (f *fakeBluetoothManager) Activate(context.Context) error { return f.recordBluetooth("activate") }
+func (f *fakeBluetoothManager) Disconnect(context.Context) error {
+	return f.recordBluetooth("disconnect")
+}
+func (f *fakeBluetoothManager) Off(context.Context) error      { return f.recordBluetooth("off") }
+func (f *fakeBluetoothManager) Forget(context.Context) error   { return f.recordBluetooth("forget") }
+func (f *fakeBluetoothManager) TestTone(context.Context) error { return f.recordBluetooth("tone") }
+func (f *fakeBluetoothManager) SetAutoEnable(_ context.Context, enabled bool) error {
+	return f.recordBluetooth(fmt.Sprintf("auto:%t", enabled))
+}
+func (f *fakeBluetoothManager) BluetoothCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return append([]string(nil), f.calls...)
 }

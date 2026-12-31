@@ -1,11 +1,15 @@
 package comms
 
 import (
+	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/openmanet/openmanetd/internal/comms/audio"
 	"github.com/openmanet/openmanetd/internal/comms/control"
 	"github.com/openmanet/openmanetd/internal/comms/gpio"
+	"github.com/openmanet/openmanetd/internal/comms/linkwatch"
+	"github.com/openmanet/openmanetd/internal/comms/roapi"
 	"github.com/openmanet/openmanetd/internal/comms/rtp"
 	"github.com/openmanet/openmanetd/internal/comms/talkgroup"
 	"github.com/openmanet/openmanetd/internal/comms/webaudio"
@@ -167,6 +171,7 @@ func TestService_Snapshot_ZeroAllocSteadyState(t *testing.T) {
 
 	rt := &CommsRuntime{
 		WebBridge: bridge,
+		Link:      newIsolatedWatcher(t),
 		Ports: []*PortChannel{
 			{cfg: McastPortConfig{Address: "a", Port: 1}, Jitter: rtp.NewJitterBuffer(rtp.PrebufferPackets, rtp.MaxDepth)},
 			{cfg: McastPortConfig{Address: "b", Port: 2}, Jitter: rtp.NewJitterBuffer(rtp.PrebufferPackets, rtp.MaxDepth)},
@@ -175,12 +180,19 @@ func TestService_Snapshot_ZeroAllocSteadyState(t *testing.T) {
 
 	rt.VLMFault.Store(&gpio.FaultMonitor{Log: zerolog.Nop()})
 
+	rt.Roapi = newConnectedEngine(t)
+	rt.radio = &radioPath{}
+	rt.radio.headsetOn.Store(true)
+
 	svc := &Service{Cfg: &CommsConfig{ControlSource: "web"}, Rt: rt}
 
 	var dst CommsSnapshot
 
 	// Warmup: establishes the Ports slice capacity.
 	svc.Snapshot(&dst)
+	require.Equal(t, "isolated", dst.LinkWatch.State)
+	require.True(t, dst.Roapi.Connected)
+	require.True(t, dst.Roapi.HeadsetOn)
 
 	allocs := testing.AllocsPerRun(100, func() {
 		svc.Snapshot(&dst)
@@ -288,4 +300,136 @@ func TestBroadcastEncoderAudioSnapshot_ZeroAlloc(t *testing.T) {
 	})
 
 	assert.Equal(t, 0.0, allocs, "audio.BroadcastEncoder.Snapshot must not allocate")
+}
+
+// newIsolatedWatcher returns a watcher driven to StateIsolated by one Step.
+func newIsolatedWatcher(t *testing.T) *linkwatch.Watcher {
+	t.Helper()
+
+	w := linkwatch.New(zerolog.Nop(), linkwatch.Deps{
+		Probe:    func(time.Duration) (linkwatch.Counts, error) { return linkwatch.Counts{}, nil },
+		Settings: func() linkwatch.Settings { return linkwatch.Settings{NoPeersBlock: true} },
+	})
+	require.NotNil(t, w)
+	w.Step()
+
+	return w
+}
+
+func TestService_Snapshot_LinkWatchSection(t *testing.T) {
+	t.Parallel()
+
+	w := newIsolatedWatcher(t)
+	w.NotePTTBlocked()
+
+	svc := &Service{Rt: &CommsRuntime{Link: w}}
+
+	var dst CommsSnapshot
+
+	svc.Snapshot(&dst)
+	assert.Equal(t, "isolated", dst.LinkWatch.State)
+	assert.EqualValues(t, 1, dst.LinkWatch.PTTBlocked)
+
+	unknown := linkwatch.Snapshot{State: linkwatch.StateUnknown.String()}
+
+	t.Run("nil runtime zeroes the section", func(t *testing.T) {
+		t.Parallel()
+
+		d := CommsSnapshot{LinkWatch: linkwatch.Snapshot{State: "isolated", PTTBlocked: 9}}
+		(&Service{}).Snapshot(&d)
+		assert.Equal(t, unknown, d.LinkWatch)
+	})
+
+	t.Run("nil service zeroes the section", func(t *testing.T) {
+		t.Parallel()
+
+		d := CommsSnapshot{LinkWatch: linkwatch.Snapshot{State: "isolated", PTTBlocked: 9}}
+		(*Service)(nil).Snapshot(&d)
+		assert.Equal(t, unknown, d.LinkWatch)
+	})
+
+	t.Run("runtime without watcher reads unknown", func(t *testing.T) {
+		t.Parallel()
+
+		d := CommsSnapshot{LinkWatch: linkwatch.Snapshot{State: "isolated"}}
+		(&Service{Rt: &CommsRuntime{}}).Snapshot(&d)
+		assert.Equal(t, unknown, d.LinkWatch)
+	})
+}
+
+// newConnectedEngine returns a ROAPI engine whose slot a device holds. Run is not
+// needed for that.
+func newConnectedEngine(t *testing.T) *roapi.Engine {
+	t.Helper()
+
+	engine := roapi.New(roapi.Deps{Log: zerolog.Nop()})
+
+	_, err := engine.Connect(roapi.Device{Name: "radio"})
+	require.NoError(t, err)
+
+	return engine
+}
+
+func TestService_SnapshotRoapi(t *testing.T) {
+	t.Parallel()
+
+	engine := newConnectedEngine(t)
+	_, err := engine.Connect(roapi.Device{Name: "second"})
+	require.Error(t, err)
+
+	svc := &Service{Rt: &CommsRuntime{Roapi: engine, radio: &radioPath{}}}
+
+	var dst CommsSnapshot
+
+	svc.Snapshot(&dst)
+	assert.Equal(t, roapi.Snapshot{Enabled: true, Connected: true, Sessions: 1, SessionsRefused: 1}, dst.Roapi)
+
+	svc.Rt.radio.headsetOn.Store(true)
+	svc.Snapshot(&dst)
+	assert.Equal(t, roapi.Snapshot{Enabled: true, Connected: true, HeadsetOn: true, Sessions: 1, SessionsRefused: 1}, dst.Roapi)
+
+	out, err := json.Marshal(&dst)
+	require.NoError(t, err)
+	assert.Contains(t, string(out), `"roapi":{"sessions":1,"sessions_refused":1,`)
+
+	stale := dst.Roapi
+
+	for name, gone := range map[string]*Service{
+		"nil service":            nil,
+		"nil runtime":            {},
+		"runtime without engine": {Rt: &CommsRuntime{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			d := CommsSnapshot{Roapi: stale}
+			gone.Snapshot(&d)
+			assert.Zero(t, d.Roapi)
+		})
+	}
+}
+
+// The registry reuses one CommsSnapshot, so a section that is not cleared would
+// show a runtime that is gone.
+func TestService_Snapshot_ClearsFECAdapterWithoutRuntime(t *testing.T) {
+	t.Parallel()
+
+	for name, gone := range map[string]*Service{"nil service": nil, "nil runtime": {}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			d := CommsSnapshot{FECAdapter: FECAdapterSnapshot{CurrentLevel: 40, Floor: 20, Transitions: 2}}
+			gone.Snapshot(&d)
+			assert.Zero(t, d.FECAdapter)
+		})
+	}
+}
+
+func TestService_Snapshot_ClearsWebBridgeWithoutBridge(t *testing.T) {
+	t.Parallel()
+
+	d := CommsSnapshot{WebBridge: webaudio.BridgeSnapshot{RxPushIn: 7, Consumers: 1}}
+	(&Service{Rt: &CommsRuntime{}}).Snapshot(&d)
+
+	assert.Zero(t, d.WebBridge)
 }

@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/rs/zerolog"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -16,6 +19,7 @@ import (
 	"github.com/openmanet/openmanetd/internal/comms"
 	"github.com/openmanet/openmanetd/internal/comms/control"
 	"github.com/openmanet/openmanetd/internal/comms/control/alsa"
+	"github.com/openmanet/openmanetd/internal/comms/linkwatch"
 	"github.com/openmanet/openmanetd/internal/comms/talkgroup"
 	"github.com/openmanet/openmanetd/internal/config"
 )
@@ -47,6 +51,11 @@ type CommsService struct {
 	// mu serializes UpdateAudioMixer: the hardware write and the config
 	// persist must not interleave between concurrent requests.
 	mu sync.Mutex
+
+	// updateMu serializes UpdateCommsConfig. Otherwise the call that wrote the file last
+	// might not be the one that started or stopped comms last. Not mu, because comms can
+	// take seconds to stop.
+	updateMu sync.Mutex
 }
 
 // commsService returns the live *comms.Service via the injected accessor,
@@ -60,13 +69,24 @@ func (c *CommsService) commsService() *comms.Service {
 	return c.Service()
 }
 
+// controlSourceNone is the config value of the source with no local audio.
+const controlSourceNone = "none"
+
 // controlSourceToProto maps a config string to the proto ControlSource enum.
 func controlSourceToProto(src string) commsv1.ControlSource {
-	switch strings.ToLower(src) {
+	switch strings.ToLower(strings.TrimSpace(src)) {
 	case "nanoptt":
 		return commsv1.ControlSource_CONTROL_SOURCE_NANOPTT
 	case "web":
 		return commsv1.ControlSource_CONTROL_SOURCE_WEB
+	case "bs22":
+		return commsv1.ControlSource_CONTROL_SOURCE_BS22
+	case "bluealsa_xevent":
+		return commsv1.ControlSource_CONTROL_SOURCE_BLUEALSA_XEVENT
+	case "roip":
+		return commsv1.ControlSource_CONTROL_SOURCE_ROIP
+	case controlSourceNone:
+		return commsv1.ControlSource_CONTROL_SOURCE_NONE
 	default:
 		return commsv1.ControlSource_CONTROL_SOURCE_OPENVLM
 	}
@@ -79,6 +99,14 @@ func protoToControlSource(src commsv1.ControlSource) string {
 		return "nanoptt"
 	case commsv1.ControlSource_CONTROL_SOURCE_WEB:
 		return "web"
+	case commsv1.ControlSource_CONTROL_SOURCE_BS22:
+		return "bs22"
+	case commsv1.ControlSource_CONTROL_SOURCE_BLUEALSA_XEVENT:
+		return "bluealsa_xevent"
+	case commsv1.ControlSource_CONTROL_SOURCE_ROIP:
+		return "roip"
+	case commsv1.ControlSource_CONTROL_SOURCE_NONE:
+		return controlSourceNone
 	case commsv1.ControlSource_CONTROL_SOURCE_OPENVLM:
 		return "openvlm"
 	default:
@@ -91,15 +119,25 @@ func (c *CommsService) GetCommsConfig(_ context.Context, _ *emptypb.Empty) (*com
 	return &commsv1.GetCommsConfigResponse{
 		CommsEnabled:  c.Cfg.GetCommsEnable(),
 		ControlSource: controlSourceToProto(c.Cfg.GetCommsControlSource()),
+		RoapiEnabled:  c.Cfg.GetCommsRoapiEnable(),
+		RoapiAvailable: comms.RoapiAvailable(c.Cfg.GetCommsControlSource(),
+			c.Cfg.GetCommsBluetoothPttEnable()),
+		RoapiTokenRequired: new(c.Cfg.GetCommsRoapiRequireToken()),
 	}, nil
 }
 
-// UpdateCommsConfig updates the EnableComms and ControlSource settings,
-// persisting them to the config file and applying changes at runtime.
+// UpdateCommsConfig updates the EnableComms, ControlSource and, when given, RoapiEnabled
+// and RoapiTokenRequired settings, persisting them to the config file and applying changes
+// at runtime. That ends a ROAPI session, so no device stays connected without a token once
+// one is required.
 func (c *CommsService) UpdateCommsConfig(_ context.Context, req *commsv1.UpdateCommsConfigRequest) (*commsv1.UpdateCommsConfigResponse, error) {
 	ctrlSrc := protoToControlSource(req.GetControlSource())
 
-	if err := c.Cfg.PersistCommsConfig(req.GetEnableComms(), ctrlSrc); err != nil {
+	c.updateMu.Lock()
+	defer c.updateMu.Unlock()
+
+	roapi := &config.RoapiSettings{Enable: req.RoapiEnabled, RequireToken: req.RoapiTokenRequired}
+	if err := c.Cfg.PersistCommsConfig(req.GetEnableComms(), ctrlSrc, roapi); err != nil {
 		c.Log.Error().Err(err).Msg("Failed to persist comms config")
 
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to persist comms config: %w", err))
@@ -401,6 +439,26 @@ func (c *CommsService) SendPTTEvent(_ context.Context, req *commsv1.SendPTTEvent
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid PTT event type"))
 	}
 
+	// Web PTT is decided here, once, so the client always learns the outcome:
+	// startTransmission does not re-check in web mode. A press that would
+	// start TX (PTTDown, or a toggle while idle) with no mesh peers is
+	// refused. Releases are never refused. With no transmission open, browser
+	// audio is separately dropped while isolated, whatever the client does
+	// with the refusal. IsBroadcasting trails the event queue, so toggles sent
+	// back to back by an RPC client can be judged on the previous state; the
+	// web UI never sends a toggle.
+	svc := c.commsService()
+	starts := ev == control.PTTDown || (ev == control.PTTToggle && !svc.IsBroadcasting())
+
+	if starts && svc.PTTBlockedNoPeers() {
+		svc.NotePTTBlocked()
+
+		return &commsv1.SendPTTEventResponse{
+			Success:       false,
+			BlockedReason: commsv1.PTTBlockReason_PTT_BLOCK_REASON_NO_PEERS,
+		}, nil
+	}
+
 	ws.Push(ev)
 
 	return &commsv1.SendPTTEventResponse{Success: true}, nil
@@ -509,12 +567,23 @@ func audioMixerStateToProto(st alsa.State) *commsv1.AudioMixerState {
 	return out
 }
 
+// mixerOff reports whether the saved control source is none. Such a node has no
+// headset, so the mixer RPCs answer as they do without a sound card and never
+// reach the mixer, which would detect, open and change one.
+func (c *CommsService) mixerOff() bool {
+	return controlSourceToProto(c.Cfg.GetCommsControlSource()) == commsv1.ControlSource_CONTROL_SOURCE_NONE
+}
+
 // GetAudioMixer reads the device's hardware mixer state. A missing sound
-// card is reported as available=false, not as an error, so the UI can
-// render a disabled panel.
+// card, or the none control source, is reported as available=false, not as an
+// error, so the UI can render a disabled panel.
 func (c *CommsService) GetAudioMixer(ctx context.Context, _ *emptypb.Empty) (*commsv1.GetAudioMixerResponse, error) {
 	if c.Mixer == nil {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("audio mixer not available"))
+	}
+
+	if c.mixerOff() {
+		return &commsv1.GetAudioMixerResponse{State: &commsv1.AudioMixerState{}}, nil
 	}
 
 	st, err := c.Mixer.State(ctx)
@@ -534,10 +603,15 @@ func (c *CommsService) GetAudioMixer(ctx context.Context, _ *emptypb.Empty) (*co
 // UpdateAudioMixer applies the provided fields to hardware first, then
 // persists volumes and AGC to the config file. Hardware-before-persist
 // ordering means a failed persist can never leave config claiming a level
-// the hardware rejected.
+// the hardware rejected. With the none control source the update is refused as
+// it is without a sound card.
 func (c *CommsService) UpdateAudioMixer(ctx context.Context, req *commsv1.UpdateAudioMixerRequest) (*commsv1.UpdateAudioMixerResponse, error) {
 	if c.Mixer == nil {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("audio mixer not available"))
+	}
+
+	if c.mixerOff() {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, alsa.ErrNoCard)
 	}
 
 	c.mu.Lock()
@@ -591,4 +665,98 @@ func (c *CommsService) UpdateAudioMixer(ctx context.Context, req *commsv1.Update
 	}
 
 	return &commsv1.UpdateAudioMixerResponse{State: audioMixerStateToProto(st)}, nil
+}
+
+// linkAlertsConfigToProto maps the persisted link alert settings onto the wire message.
+func linkAlertsConfigToProto(cfg *config.Config) *commsv1.LinkAlertsConfig {
+	return &commsv1.LinkAlertsConfig{
+		NoPeersBlockEnabled: cfg.GetCommsLinkAlertsNoPeersBlock(),
+		RestoredToneEnabled: cfg.GetCommsLinkAlertsRestoredTone(),
+		RestoredAfter:       durationpb.New(cfg.GetCommsLinkAlertsRestoredAfter()),
+	}
+}
+
+// linkStateToProto maps a watcher status onto the wire message. Unknown
+// maps to UNSPECIFIED; IsolatedSince and IsolatedFor are set only while
+// isolated and LastOutage only when non-zero. IsolatedFor is measured on the
+// device's monotonic clock, so clients show elapsed time from it rather than
+// subtracting the wall-clock IsolatedSince from their own clock.
+func linkStateToProto(st linkwatch.Status) *commsv1.LinkState {
+	out := &commsv1.LinkState{
+		Status:         commsv1.LinkStatus_LINK_STATUS_UNSPECIFIED,
+		ReachableNodes: int32(min(max(st.Reachable, 0), math.MaxInt32)),
+		RestoredCues:   st.RestoredCues,
+	}
+
+	switch st.State {
+	case linkwatch.StateConnected:
+		out.Status = commsv1.LinkStatus_LINK_STATUS_CONNECTED
+	case linkwatch.StateIsolated:
+		out.Status = commsv1.LinkStatus_LINK_STATUS_ISOLATED
+		out.IsolatedFor = durationpb.New(st.IsolatedFor)
+
+		if !st.IsolatedSince.IsZero() {
+			out.IsolatedSince = timestamppb.New(st.IsolatedSince)
+		}
+	case linkwatch.StateUnknown:
+	}
+
+	if st.LastOutage > 0 {
+		out.LastOutage = durationpb.New(st.LastOutage)
+	}
+
+	return out
+}
+
+// GetLinkAlertsConfig returns the persisted link alert settings and the live
+// link state. With comms down the state is UNSPECIFIED with no timestamps.
+func (c *CommsService) GetLinkAlertsConfig(_ context.Context, _ *commsv1.GetLinkAlertsConfigRequest) (*commsv1.GetLinkAlertsConfigResponse, error) {
+	st, _ := c.commsService().LinkStatus()
+
+	source := controlSourceToProto(c.Cfg.GetCommsControlSource())
+
+	return &commsv1.GetLinkAlertsConfigResponse{
+		Config:        linkAlertsConfigToProto(c.Cfg),
+		Link:          linkStateToProto(st),
+		ControlSource: source,
+		AlertsSuppressed: source == commsv1.ControlSource_CONTROL_SOURCE_ROIP ||
+			source == commsv1.ControlSource_CONTROL_SOURCE_NONE,
+		PeerTimeout: durationpb.New(c.Cfg.GetCommsLinkAlertsPeerTimeout()),
+	}, nil
+}
+
+// UpdateLinkAlertsConfig persists the provided link alert settings. The
+// watcher re-reads settings on every use, so comms is never restarted.
+func (c *CommsService) UpdateLinkAlertsConfig(_ context.Context, req *commsv1.UpdateLinkAlertsConfigRequest) (*commsv1.UpdateLinkAlertsConfigResponse, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	var (
+		noPeers  *bool
+		restored *bool
+		after    *time.Duration
+	)
+
+	if req.NoPeersBlockEnabled != nil {
+		v := req.GetNoPeersBlockEnabled()
+		noPeers = &v
+	}
+
+	if req.RestoredToneEnabled != nil {
+		v := req.GetRestoredToneEnabled()
+		restored = &v
+	}
+
+	if req.RestoredAfter != nil {
+		v := req.GetRestoredAfter().AsDuration()
+		after = &v
+	}
+
+	if err := c.Cfg.PersistCommsLinkAlerts(noPeers, restored, after); err != nil {
+		c.Log.Error().Err(err).Msg("Failed to persist comms link alerts config")
+
+		return nil, connect.NewError(connect.CodeInternal, errors.New("failed to persist link alerts config"))
+	}
+
+	return &commsv1.UpdateLinkAlertsConfigResponse{Config: linkAlertsConfigToProto(c.Cfg)}, nil
 }

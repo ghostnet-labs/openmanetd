@@ -42,6 +42,7 @@ const POLL_BUDGET = {
   '/comms': {
     GetAudioMixer: perMinute(5_000), // DeviceAudioPanel POLL_MS
     GetCommsStatus: perMinute(10_000), // COMMS_STATUS_POLL_INTERVAL
+    GetLinkAlertsConfig: perMinute(5_000), // LinkAlertsPanel POLL_MS, shows a lost link within seconds
     GetMeshSnapshot: perMinute(10_000), // MESH_STATUS_POLL_INTERVAL
   },
   '/gps': { GetGNSSStatus: perMinute(2_000) }, // GpsStatus POLL_INTERVAL

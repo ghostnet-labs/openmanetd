@@ -5,7 +5,7 @@ internally, how each component relates to the others, and how to extend it.
 It is the companion to the higher-level [README](README.md).
 
 The package was reorganized from a flat 40+ file layout into orchestration
-code at the top level plus ten leaf sub-packages. References below use the
+code at the top level plus twelve sub-packages. References below use the
 current names; if you're reading older history, the old single-port,
 `pionRTPSession` / `rtpJitterBuffer` / `swappableSender` / `broadcastEncoder`
 shape has been retired.
@@ -27,6 +27,7 @@ shape has been retired.
 11. [Interface Reference](#11-interface-reference)
 12. [Extending the Package](#12-extending-the-package)
 13. [Testing Strategy](#13-testing-strategy)
+14. [Radio over API](#14-radio-over-api)
 
 ---
 
@@ -42,15 +43,21 @@ internal/comms/
 ├── fec_adapter.go        FECAdapter (loss-adaptive packetLossPerc loop)
 ├── lifecycle.go          Start, startHardwareAudio / initAudioIO,
 │                         seedActiveChannel, startAnnouncer,
-│                         startGPIOSelector
-├── manager.go            CommsManager (Enable / Disable / IsRunning)
+│                         startGPIOSelector, startLinkWatch
+├── manager.go            CommsManager (Enable / Disable / IsRunning /
+│                         State)
 ├── service.go            Service + Default()/SetDefault() singleton +
 │                         SelectTalkGroup / ActiveTalkGroup / Events /
 │                         forwardSelections + WebAudioBridge /
 │                         WebEventSource / TalkGroupStates /
 │                         EnableTalkGroupSend / Receive
 ├── snapshot.go           CommsSnapshot + Service.Snapshot (instrumentation)
-├── transmit.go           Run, beginTransmission, endTransmission,
+├── talker.go             claimTx / releaseTx (who transmits), headsetGate,
+│                         sendDeviceFrame
+├── headset.go            runHeadset (PTT loop while ROAPI is active; the
+│                         headset may be missing)
+├── radio.go              Joins the ROAPI engine to the node's audio
+├── transmit.go           Run, startTransmission, endTransmission,
 │                         drainPlaybackBuffer, queueLocalAudioFrame,
 │                         isBroadcasting, pttStartDelay
 ├── receive.go            receiveLoop, playoutOneFrame, webPlayoutLoop,
@@ -59,13 +66,17 @@ internal/comms/
 │                         replaceNetwork, listenRTPReceiver
 ├── port_channel.go       McastPortConfig, McastPortState, PortChannel,
 │                         MarkRemoteRx, closePartial
-├── control_register.go   init() registers the four backends with
+├── control_register.go   init() registers the backends with
 │                         control.Register; buildControlDeps; Validate
-├── device.go             normalizeControlSource, findCommDevice,
-│                         logInputDeviceList
+├── device.go             normalizeControlSource, RoapiAvailable,
+│                         findCommDevice, logInputDeviceList
 │
 ├── announce/             Talk group voice announcements (F2)
 │   ├── announce.go           Player (latest-wins slot, 20 ms pacing loop)
+│   ├── cues.go               Cue (CueNoPeers "Denied", CueLinkRestored
+│   │                         "Rise"), synthesized int16 frames built at
+│   │                         init, CueFrames; Player.Cue shares the
+│   │                         latest-wins slot with Announce
 │   ├── clips.go              go:embed clips/*.opus + decode-at-start
 │   ├── ogg.go                minimal read-only Ogg page/packet walker
 │   └── clips/                tg_01.opus … tg_05.opus (Piper, CC BY 4.0)
@@ -74,7 +85,7 @@ internal/comms/
 ├── audio/                Hardware-bound capture + per-port playback
 │   ├── encoder.go            BroadcastEncoder + Deps + SendFn
 │   ├── init.go               Init.BuildAudio / OpenBroadcastStream /
-│   │                         ReopenBroadcast / StartHardware
+│   │                         StartHardware
 │   └── port_slot.go          PortSlot (per-port playback wiring)
 │
 ├── audiopool/            Buffer pools + audio constants (leaf)
@@ -95,6 +106,9 @@ internal/comms/
 │   │                         HIDPathOpener + DetectAndSetALSACard(With)
 │   ├── roip.go               ROIPSource (COS + VOX bridge)
 │   ├── nanoptt.go            NanoPTTSource (evdev key press → PTTToggle)
+│   ├── idle.go               NewIdleSource (the none source: no events)
+│   ├── bs22_*.go, bluetooth_event_source.go
+│   │                         Buttons of Bluetooth headsets
 │   └── web_event_source.go   WebEventSource (RPC Push)
 │
 ├── device/               Hardware discovery + AudioStream wrapper
@@ -115,6 +129,16 @@ internal/comms/
 │   └── hardware.go           sole go-gpiocdev importer (cdev uAPI v2:
 │                             pull-up, both edges, kernel debounce)
 │
+├── roapi/                Engine of Radio over API (leaf but for audiopool)
+│   ├── engine.go             Engine, Run (the only goroutine), Connect
+│   ├── session.go            Session, outbox to the device
+│   ├── heartbeat.go          The node's heartbeats and their answers
+│   ├── uplink.go             The device's talk
+│   ├── downlink.go           Talks to the device: mesh and headset
+│   ├── framequeue.go         FrameQueue (200 ms ring)
+│   ├── types.go              Deps, Source, Speaker, messages, errors
+│   └── snapshot.go           Counters
+│
 ├── rtp/                  RTP/RTCP transport + jitter buffer
 │   ├── session.go            Session, Sender, SSRCFromID, ParseIncoming
 │   ├── jitter.go             JitterBuffer (ring buffer + SSRC tracking +
@@ -122,6 +146,13 @@ internal/comms/
 │   └── transport.go          PacketWriter, PacketReader, SwappableSender
 │                             (lock-free + SwapAndDeferClose),
 │                             SwappableReceiver, SwapCloseGrace
+│
+├── linkwatch/            Mesh link watcher (leaf; atomics, no lock)
+│   └── watcher.go            Watcher (Unknown/Connected/Isolated state
+│                             machine), IsolatedNow (PTT predicate,
+│                             fails open), Step, Run (2 s tick), outage
+│                             clock on monotonic time, restored-cue
+│                             deferral + 30 s drop, Snapshot
 │
 ├── talkgroup/            Talk group event vocabulary + registry (F1, leaf)
 │   ├── event.go              Source (RPC/GPIO/Init), Kind
@@ -242,7 +273,8 @@ CommsConfig
 ├── McastPorts                []McastPortConfig     one entry per talk group
 ├── RtpID                     string                → SSRC seed
 │
-├── ControlSource             string  "openvlm" | "roip" | "web" | "nanoptt"
+├── ControlSource             string  "openvlm" | "roip" | "web" | "nanoptt" |
+│                                     "none" | "bs22" | "bluealsa_xevent"
 │
 ├── BluetoothInputDevice      string                audio device spec
 ├── BluetoothOutputDevice     string
@@ -280,6 +312,15 @@ CommsConfig
 ├── VLMUSBFaultLine           string                comms.vlmUsbFault.line
 │                                                   (default GPIO25)
 │
+├── RoapiEnable               bool                  the setting; roapiActive()
+│                                                   says whether ROAPI runs
+├── RoapiMaxTalk              time.Duration         longest single talk
+├── RoapiTalkgroup            int                   to start with, 0 = unset
+├── RoapiPrepare              func() error          loads the access token, if
+│                                                   devices need one
+├── SaveRoapiTalkgroup        func(int) error       once a selection has stood
+│                                                   for 3 s, and at stop
+│
 └── Debug, Loopback, Trace    bool
 ```
 
@@ -299,7 +340,6 @@ CommsRuntime
 ├── Decoder           codec.AudioDecoder
 │
 ├── BroadcastStream   device.AudioStream         *audio.BroadcastEncoder
-├── ReopenBroadcast   func() error               wraps audio.Init.ReopenBroadcast
 │
 ├── WebBridge         *webaudio.Bridge           non-nil only in web mode
 ├── WebEvtSrc         *control.WebEventSource    non-nil only in web mode
@@ -324,6 +364,11 @@ CommsRuntime
 │                                                failure / minimal tests
 ├── GPIOSel           *gpio.Selector             nil off-Raven / disabled /
 │                                                open failure
+├── Roapi             *roapi.Engine              nil unless ROAPI is active
+├── radio             *radioPath (private)       audio to and from the radio
+│                                                device; nil with Roapi
+├── txMu, txHolder    (private)                  who holds the transmission,
+│                                                see §6
 └── selectMu          sync.Mutex (private)       serializes SelectTalkGroup's
                                                  multi-port flip; never taken
                                                  on frame paths
@@ -374,6 +419,12 @@ PortChannel
 stamps `RxGate` and, when this port is currently send-enabled, primes
 `rt.RemoteRxActive` so the next PTT attempt sees a busy channel without
 waiting for the next decay tick.
+
+A muted port never reaches `MarkRemoteRx`. `receiveLoop` instead stamps
+the port's `mutedRxAt` when the discarded datagram looks like RTP (length
+and version only, no parse). The link check reads the newest of `RxGate`
+and `mutedRxAt` across ports, so peer audio on a muted talk group still
+counts as a connection without making the channel busy.
 
 `closePartial()` is the safe rollback path used by both the
 `buildSinglePortChannel` defer and the bulk cleanup in `buildNetwork`
@@ -429,10 +480,11 @@ Owns the start/stop lifecycle.
 ```go
 type CommsManager struct { … }
 
-func NewCommsManager(cfg *config.Config, log zerolog.Logger) *CommsManager
+func NewCommsManager(cfg *config.Config, logger zerolog.Logger, mixer *alsa.Volume) *CommsManager
 func (m *CommsManager) Enable() error  // synchronous Validate; bg Start
 func (m *CommsManager) Disable()       // cancels ctx and waits
 func (m *CommsManager) IsRunning() bool
+func (m *CommsManager) State() State // off, on (also in a restart) or failed; never waits
 ```
 
 `Enable()` calls `cfg.Validate()` on the same goroutine so an unknown
@@ -533,11 +585,13 @@ rtp.Session
 ```
 
 Concurrency: `Session.Send` is single-writer per session — each
-`PortChannel` owns one session, and the only caller is the
-`audio.BroadcastEncoder.encodeLoop` goroutine via `sendToAllPorts`.
-Adding a second concurrent `Send` caller without external
-synchronization is a bug; the call invariant is enforced by code review,
-not a mutex.
+`PortChannel` owns one session. Without ROAPI the only caller is the
+`audio.BroadcastEncoder.encodeLoop` goroutine via `sendToAllPorts`. With
+ROAPI the engine's goroutine is a second one (`sendDeviceFrame`), and
+`rt.txMu` keeps the two apart: `headsetGate` takes it around each frame of
+the encode loop. The shared `rt.Encoder` is protected the same way. Adding
+another caller of `Send` without that lock is a bug; the invariant is
+enforced by code review.
 
 ---
 
@@ -555,9 +609,16 @@ Start(ctx)
   │       fills McastPorts from config.GetMulticastTalkGroups,
   │       expands BluetoothAudioDeviceHint, applies ROIP defaults
   │
-  ├─ 3. control.DetectAndSetALSACard(cfg.Log)         (openvlm/roip only)
-  │       device.DefaultBinder().Bind(): DiscoverCM108 + SelectCM108
-  │       pairs hidraw + ALSA card from one USB parent → ALSA_CARD
+  ├─ 3. cfg.prepareRoapi()
+  │       ROAPI active → RoapiPrepare (access token, if devices need one;
+  │                                    an error is logged)
+  │       turned on but not available → one Warn
+  │
+  ├─ 3a. control.DetectAndSetALSACard(cfg.Log)        (openvlm/roip only;
+  │       device.DefaultBinder().Bind():                skipped while
+  │       DiscoverCM108 + SelectCM108 pairs             ROAPI is active)
+  │       hidraw + ALSA card from one USB
+  │       parent → ALSA_CARD
   │
   ├─ 4. Set log level (Trace → TraceLevel; Debug → DebugLevel)
   │       cfg.logInputDeviceList()                    (Debug, non-web)
@@ -580,7 +641,8 @@ Start(ctx)
   │           ├─ if Send:    DialUDP → Sender, RTCP +1, rtp.NewSession
   │           ├─ if Receive: ListenConfig (SO_REUSEPORT) →
   │           │              SetReadBuffer(1 MiB) → JoinMulticastGroup →
-  │           │              NewJitterBuffer
+  │           │              NewJitterBuffer, PlaybackBuffer (depth 4,
+  │           │              assigned here and never again)
   │           └─ on any error: pc.closePartial(), unwind
   │
   ├─ 8. Assemble CommsRuntime { Encoder, Decoder, Ports,
@@ -592,14 +654,33 @@ Start(ctx)
   │       makes an initial SetPacketLossPerc(floor) call to scrub
   │       any stale value from a previous enable cycle.
   │
-  ├─ 9. SetDefault(&Service{Cfg: cfg, Rt: rt})
-  │       publishes the live instance for HTTP handlers
+  ├─ 8b. cfg.startLinkWatch(rt)
+  │       builds rt.Link = linkwatch.New(...) from cfg.LinkProbe; leaves
+  │       it nil when no probe is wired (PTT and cues unchanged). Must
+  │       run BEFORE SetDefault so RPC handlers and the bridge poll never
+  │       see rt.Link written. Safe ahead of initAudioIO/startAnnouncer:
+  │       OnRestored resolves rt.Announcer / rt.WebBridge when it fires,
+  │       and both are set before Run starts the watcher goroutine.
   │
-  ├─ 9a. cfg.seedActiveChannel(rt)
+  ├─ 8c. cfg.setUpRoapi(rt)                           (ROAPI active only)
+  │       second jitter buffer and decoder per port, rt.radio, rt.Roapi;
+  │       restoreTalkgroup turns on the saved group and no other
+  │
+  ├─ 8d. cfg.seedActiveChannel(rt)
   │       derives the boot-time active group from the seeded per-port
   │       toggles (first port with both directions on), stores
   │       rt.ActiveChannel, and emits one KindSelected event tagged
   │       SourceInit — which the announcer ignores, so boot is silent
+  │
+  ├─ 8e. cfg.saveSelections(rt)                       (ROAPI active only)
+  │       listener + one goroutine that writes comms.roapi.talkgroup; it ends
+  │       at the end of Start, after SetDefault(nil)
+  │
+  ├─ 9. SetDefault(&Service{Cfg: cfg, Rt: rt})
+  │       publishes the live instance for HTTP handlers
+  │
+  │     Steps 10 and 11 are skipped while ROAPI is active with a headset
+  │     (headsetOptional): runHeadset does both, again and again.
   │
   ├─10. cfg.buildEventSource(rt)
   │       factory := controlLookup(ControlSource)     (control.Lookup)
@@ -609,21 +690,22 @@ Start(ctx)
   ├─11. rt.audioCleanup = cfg.initAudioIO(ctx, rt)
   │       web → rt.WebBridge = webaudio.NewBridge(cfg.Log,
   │                func(p []byte) { cfg.sendToAllPorts(rt, p) })
+  │       none → nothing
   │       else → retries cfg.startHardwareAudio(rt) up to
   │              audioInitAttempts times:
-  │              builds audio.Init{Deps: …}, []audio.PortSlot, calls
+  │              builds audio.Init{Deps: …}, []audio.PortSlot (reusing
+  │              each port's PlaybackBuffer, drained), calls
   │              audioInit.StartHardware(slots) →
   │                malgo.InitContext (ALSA probe log lines suppressed
   │                  via an in-handler string filter) +
   │                Init.BuildAudio (per-port playback + broadcast capture) +
   │                stream Start; returns cleanup func
   │              rt.BroadcastStream = broadcast
-  │              rt.ReopenBroadcast = audioInit.ReopenBroadcast wrapper
   │              defer cleanup()
   │
   ├─11a. cfg.startAnnouncer(ctx, rt)
   │       must run after initAudioIO: needs the per-port playback
-  │       streams and checks rt.WebBridge to skip web mode. Decodes
+  │       streams. Skipped with web and none. Decodes
   │       the embedded clips (announce.New), stores rt.Announcer,
   │       spawns player.Run(ctx), registers the KindSelected →
   │       Announce listener (SourceInit excluded). Best-effort:
@@ -638,6 +720,14 @@ Start(ctx)
   │
   └─12. cfg.Run(ctx, rt, src)   ← blocks until ctx canceled
 ```
+
+Steps 8d and 8e come before SetDefault, so that no selection by a caller is
+overwritten by the first group or missed by the saver.
+
+Steps 7 and 8b sit ahead of SetDefault on purpose: the per-port
+`PlaybackBuffer` and `rt.Link` are written once there and never again, so
+readers need no synchronization. Hardware init, at startup and on in-run
+recovery, reuses the same buffers.
 
 The SetDefault call sits at step 9, before the event source is built, so
 RPC handlers that race the start (e.g. an HTTP request hitting in the
@@ -669,10 +759,22 @@ Once `Start` reaches step 12 the following goroutines are live:
         │         and writes rt.Encoder.SetPacketLossPerc on a
         │         transition. Exits on ctx.Done.
         │
+        ├── go rt.Link.Run(ctx)                (only when rt.Link != nil)
+        │     └── 2 s ticker. Step() samples the neighbor probe,
+        │         advances the Unknown/Connected/Isolated machine, and
+        │         flushes a pending restored cue once Busy() is false
+        │         (dropped after 30 s). OnRestored plays CueLinkRestored
+        │         via playCue, or is left to the bridge in web mode.
+        │         Exits on ctx.Done.
+        │
+        ├── go rt.Roapi.Run(ctx)               (only while ROAPI is active)
+        │     └── the engine, see §14. Run waits for it before it returns.
+        │
         └── for ev := range src.Events(ctx):
-              PTTDown   → beginTransmission(rt)
+              PTTDown   → startTransmission(rt)
               PTTUp     → endTransmission(rt)
               PTTToggle → toggle by current Broadcasting state
+            While ROAPI is active with a headset, runHeadset is this loop.
 
   [announce.Player, spawned by startAnnouncer — hardware audio mode only]
   └── player.Run(ctx) — waits on the depth-1 latest-wins request slot;
@@ -703,6 +805,7 @@ Once `Start` reaches step 12 the following goroutines are live:
         ROIPSource      — HID poll + VOX state machine
         NanoPTTSource   — blocks on evdev.Device.ReadOne
         WebEventSource  — closes channel on ctx.Done
+        idleSource      — no goroutine; closes channel on ctx.Done
 
   [malgo-internal, managed by the miniaudio audio thread]
   ├── per port: playback callback  (int16) — drains PlaybackBuffer beep
@@ -735,8 +838,8 @@ Capture is split across two stages decoupled by a bounded channel inside
    backpressure cannot starve the audio thread and cause ADC overruns.
 
 ```
-malgo capture callback (audio thread, every 20 ms while
-                        BroadcastStream.Start() is active)
+malgo capture callback (audio thread, every 20 ms for as long as the capture
+                        device runs)
   │
   │  in []int16  (frameSize = audiopool.FrameSize = 960)
   ▼
@@ -746,27 +849,36 @@ malgo capture callback (audio thread, every 20 ms while
     select { case *tapPtr <- fp: | default: audiopool.ReturnFloat32(fp) }
   │
   ▼
-  framesCaptured.Add(1)
+  framesCaptured.Add(1)                      ← counted with the gate closed, too
+  │
+  ▼
+  TX gate (txEnabled) closed?  → return
+  │
+  ▼
   fp := audiopool.Int16Pool.Get(); copy(*fp, in)
   │
   ▼
   select {
     case encCh <- fp:                       ← non-blocking
-    default: framesDropped.Add(1)            ← consumer >60 ms behind
+    default: framesDropped.Add(1)            ← consumer >200 ms behind
              audiopool.Int16Pool.Put(fp)
   }
   return  — audio callback exits.
 
-──── goroutine boundary (encCh, cap = broadcastEncoderChanDepth = 3) ────
+──── goroutine boundary (encCh, cap = broadcastEncoderChanDepth = 10) ───
 
 encodeLoop goroutine
   │
   ▼
   for fp := range encCh:
-    apply MicGain in int16 space:
-      scaled = float32(v)*gain
-      clamp to [-32768, 32767]
-      pcm[i] = int16(scaled)
+    deps.Gate (ROAPI with a headset only): Acquire for this frame, Release
+      after it; refused → drop
+    │
+    ▼
+    apply MicGain in integer Q8, soft-knee limited
+    │
+    ▼
+    deps.OnFrame(pcm) (ROAPI with a headset only): copy for the radio device
     │
     ▼
     bufPtr := audiopool.EncBufPool.Get()    (defer Put)
@@ -807,7 +919,16 @@ fallback ──────────► rtp.SSRCFromID(localIP)
 
 `rtp.SSRCFromID` is FNV-1a 32-bit.
 
-### beginTransmission state machine
+### Who holds the transmission
+
+`rt.txHolder` is `talkerNobody`, `talkerHeadset` (whatever the control source
+stands for) or `talkerDevice` (the radio device, §14). `claimTx(t)` and
+`releaseTx(t)` in [talker.go](talker.go) are the only writers of it and of
+`rt.Broadcasting`, both under `rt.txMu`. The first to claim keeps it until it
+releases, and neither can end the other's transmission. Audio callbacks read the
+holder with `transmitting()` and never take the lock.
+
+### startTransmission state machine
 
 ```
 PTTDown / (PTTToggle when not broadcasting)
@@ -819,17 +940,33 @@ PTTDown / (PTTToggle when not broadcasting)
 isReceivingRemote(rt)?  → log "channel busy"; return  ← half-duplex
   │
   ▼
-[atomic] rt.Broadcasting.Store(true)
+hardware && linkSettings().NoPeersBlock && !rt.hasDevice()
+         && rt.Link.IsolatedNow()?
+  │        (web mode is decided by the SendPTTEvent handler instead)
+  ├─ yes → rt.Link.NotePTTBlocked(); log "PTT refused"
+  │        playCue(CueNoPeers) ("Denied", no settle wait)
+  │        return — Broadcasting stays false, TX gate never opens, so
+  │        the matching PTTUp is a silent no-op
+  └─ no  → continue                        ← fails open (nil watcher,
+  │                                           probe error, recent RTP)
+  ▼
+rt.claimTx(talkerHeadset)?                   ← sets Broadcasting
+  ├─ no  → log "the radio device has just started to transmit"; return
   │
   ▼
 rt.WebBridge != nil?  → log "Begin web transmission"; return
   │                     (browser owns audio I/O in web mode)
   ▼
-drainPlaybackBuffer(rt)
-  │
+rt.Announcer.Cancel()                        ← nil-safe; stops a cue or talk
+  │                                           group clip so it cannot
+  │                                           overlap the beep or reach the
+  │                                           mic (not on the refusal path)
   ▼
-for each pc in rt.Ports with PlaybackBuffer != nil:
-  pc.PlaybackBuffer <- rt.BeepBufferStart    ← []int16 beep into output cb
+drainPlaybackBuffer(rt); with ROAPI, drop what waits to play of the
+  │                      device's last talk
+  ▼
+queueBeep(rt, rt.BeepBufferStart)            ← into one port: a running
+  │                                           stream, else one that it wakes
   │
   ▼
 sleep cfg.transmitSettleWait(rt)             ← max(pttStartDelay,
@@ -840,18 +977,13 @@ sleep cfg.transmitSettleWait(rt)             ← max(pttStartDelay,
                                                 cleared the speaker
   │
   ▼
-rt.BroadcastStream == nil?
-  ├─ yes → rt.ReopenBroadcast() (if non-nil)
-  │           ├─ error → Broadcasting=false, return
-  │           └─ ok    → continue
-  └─ no  → continue
+rt.Broadcast() == nil?  → log Error; releaseTx; return
   │
   ▼
-rt.BroadcastStream.Start()
-  ├─ error → ReopenBroadcast() → Start() again
-  │            ├─ still error → Broadcasting=false, return
-  │            └─ ok          → continue
-  └─ ok   → "Mic stream started"
+transmissionAllowed() == false ?  → stop quietly; return
+  │                                 (changed while the tone settled)
+  ▼
+bs.SetTxEnabled(true)                        ← "TX gate opened"
 ```
 
 ### endTransmission state machine
@@ -863,20 +995,22 @@ PTTUp / (PTTToggle when broadcasting)
 [atomic] rt.Broadcasting.Load() == false ?  → log "already idle"; return
   │
   ▼
-rt.WebBridge != nil?  → Broadcasting=false; log "End web transmission"; return
+rt.headsetMayEnd() == false ?  → log "the radio device is transmitting"; return
   │
   ▼
-rt.BroadcastStream.Stop()                    (best-effort)
+rt.WebBridge != nil?  → releaseTx; log "End web transmission"; return
   │
   ▼
-drainPlaybackBuffer(rt)
+bs.SetTxEnabled(false)                       (capture keeps running)
   │
   ▼
-for each pc in rt.Ports with PlaybackBuffer != nil:
-  pc.PlaybackBuffer <- rt.BeepBufferStop     ← []int16 stop tone
+rt.Announcer.Cancel(); drainPlaybackBuffer(rt)
   │
   ▼
-[atomic] rt.Broadcasting.Store(false)
+queueBeep(rt, rt.BeepBufferStop)             ← stop tone, into one port
+  │
+  ▼
+rt.releaseTx(talkerHeadset)                  ← clears Broadcasting
 ```
 
 ---
@@ -951,6 +1085,11 @@ cfg.receiveLoop(ctx, pc, rt)            (one per receive-capable port)
   }
 ```
 
+While ROAPI is active the port has a second buffer, `pc.radioJitter`, for the
+radio device. The loop fills only the buffers that someone reads
+(`rt.buffersRead`): `pc.Jitter` while there is a headset, `radioJitter` while a
+device is connected.
+
 ### playoutOneFrame (called from per-port malgo playback callback)
 
 The playback callback runs every audio period (~20 ms) per port. It is
@@ -960,6 +1099,10 @@ not invoke `playoutOneFrame` concurrently for the same port.
 
 ```
 playoutOneFrame(pc, rt, jitter, out []int16)
+  │
+  ├─ rt.radio != nil ?              (ROAPI active; replaces the next two)
+  │     rt.playRadio(pc, jitter, out) true → return
+  │       plays the radio device's voice on one port, or silence; see §14
   │
   ├─ cfg.isBroadcasting(rt) && pc.SendEnabled.Load() ?
   │     → zeroInt16(out); return    (half-duplex local echo silence)
@@ -1067,7 +1210,7 @@ JitterBuffer
 ├── lastPush      time.Time                   for jitterIdleResetThreshold=2s
 ├── now           func() time.Time            test-injectable clock
 ├── notifyCh      chan struct{}               EnableNotify() wakeup
-├── payloadPool   sync.Pool                   []byte cap MaxOpusPayloadSize=1275
+├── payloadPool   sync.Pool                   *[MaxOpusPayloadSize=1275]byte
 ├── Overflows     atomic.Int64                count of full-buffer drops
 ├── SSRCResets    atomic.Int64
 ├── IdleResets    atomic.Int64
@@ -1240,7 +1383,7 @@ nanoPTTSource.Events(ctx)
 ```
 
 Press-to-toggle only — there is no hold-to-talk variant. The `Run` loop
-inspects current `Broadcasting` state and calls `beginTransmission` /
+inspects current `Broadcasting` state and calls `startTransmission` /
 `endTransmission` accordingly.
 
 #### `control.WebEventSource` (RPC)
@@ -1260,6 +1403,48 @@ func (w *WebEventSource) Push(ev PTTEvent)              // RPC handler entry
 The constructed `*WebEventSource` is written into `rt.WebEvtSrc` via the
 backend `Sink` callback so `Service.WebEventSource()` can return it to
 HTTP handlers.
+
+#### Web path: link-alert refusal
+
+`CommsService.SendPTTEvent` is the one place web PTT is decided:
+`startTransmission` does not re-check in web mode. A press that would start
+TX (`PTTDown`, or a `PTTToggle` while idle) with no mesh peers
+(`svc.PTTBlockedNoPeers()`) is refused, returning `success=false` with
+`blocked_reason = PTT_BLOCK_REASON_NO_PEERS` and never pushing the event.
+Releases always pass through. The bridge reacts to that reason by
+marking the client TX-blocked (its `TX_AUDIO` frames are dropped until
+PTT up or the next PTT down clears the block) and sending WebSocket
+opcode `0x0B 0x01` (no-peers) followed by the press number from the
+client's `0x09 <press>` frame, so the browser can ignore a refusal that a
+newer press has overtaken. While a client holds a press that was not
+refused, the bridge ignores its further PTT down frames: re-deciding a
+transmission already in progress could block the client and swallow its
+release. It also
+polls `GetLinkAlertsConfig` every 2 s and broadcasts `0x0B 0x02`
+(link restored) to clients when `restored_cues` increases. While no
+client is connected the poll re-baselines `restored_cues` and makes no
+RPC, so a browser that connects later never hears a stale "Rise". In web
+mode the device stays silent; the browser plays both cues.
+
+Browser audio is not gated by the PTT state machine, so while no
+transmission is open (`!Broadcasting`) the web bridge's send function drops
+frames if the node is isolated and the block is on (`webAudioBlocked`:
+`linkSettings().NoPeersBlock && rt.Link.Isolated()`, fail-open like the
+press check and without requesting a cache refresh). A client that ignores
+`blocked_reason` therefore sends nothing. An accepted transmission is never
+cut off mid-sentence, as on hardware PTT.
+
+#### `control.NewIdleSource` (none)
+
+For a node with no headset. Its channel never carries an event and closes when
+`ctx` ends. `cfg.hasLocalAudio()` is false for `none`, as for `web`, so no sound
+card is looked for or opened and there is no announcer. `linkSettings` turns the
+link alerts off.
+
+#### Bluetooth sources
+
+`bs22` and `bluealsa_xevent` get the button of a Bluetooth headset over D-Bus.
+They are not described here.
 
 ### Registry
 
@@ -1289,6 +1474,9 @@ control.Register("openvlm",  factory_openvlm)
 control.Register("roip",     factory_roip)
 control.Register("web",      factory_web)
 control.Register("nanoptt",  factory_nanoptt)
+control.Register("none",     factory_none)
+control.Register("bs22",     factory_bs22)
+control.Register("bluealsa_xevent", factory_bluealsa_xevent)
 ```
 
 Each factory casts `ControlDeps.Backend` to its expected concrete type.
@@ -1301,6 +1489,9 @@ per `ControlSource`:
 | `roip`    | `*roipBackend`    | COS mask, VOX thresh/hold, maxTX, input device, `isReceiving`/`isBroadcasting`/`setTap`/`clearTap` closures bound to `rt` |
 | `web`     | `*webBackend`     | `Sink func(*control.WebEventSource)` that writes the constructed instance into `rt.WebEvtSrc` |
 | `nanoptt` | `*nanopttBackend` | `Cfg *CommsConfig` so the factory can call `cfg.findCommDevice()` |
+| `none`    | none              | nothing: there is no button |
+| `bs22`    | `*bs22Backend`    | BlueZ path of the selected headset, readiness callback |
+| `bluealsa_xevent` | none      | nothing: the source connects to BlueALSA itself |
 
 `cfg.Validate()` runs `control.Lookup(normalizeControlSource(cfg.ControlSource))`
 synchronously from `CommsManager.Enable` so an unknown source name
@@ -1321,9 +1512,9 @@ Run(ctx, rt, src)
     case <-ctx.Done():        return
     case ev, ok := <-events:
       !ok                  → return
-      PTTDown              → beginTransmission(rt)
+      PTTDown              → startTransmission(rt)
       PTTUp                → endTransmission(rt)
-      PTTToggle            → cfg.isBroadcasting(rt) ? endTransmission : beginTransmission
+      PTTToggle            → cfg.isBroadcasting(rt) ? endTransmission : startTransmission
     }
   }
 ```
@@ -1344,7 +1535,9 @@ parallel absolute-control path lives beside it: `control/alsa.Volume`
 backs the `GetAudioMixer`/`UpdateAudioMixer` RPCs and
 `CommsConfig.AudioMixerStartup`, the closure the manager wires to
 re-apply persisted `comms.audio.*` levels after ALSA card detection
-(step 3 in §4) and after every successful in-run audio recovery. See
+(step 3a in §4) and after every successful in-run audio recovery; with ROAPI
+and a headset, each time `runHeadset` has opened the sound card instead. It is
+given the logger to report to; nil means the mixer's own. See
 [README.md § Volume control via ALSA](README.md#volume-control-via-alsa)
 for the full candidate-list resolution, persistence, and
 startup-behavior detail.
@@ -1425,11 +1618,20 @@ A selection that changes nothing emits no event. The direction toggles
 - `Announce(channel)` is non-blocking into a depth-1 latest-wins slot —
   a rapid selector spin announces only the final position. `Run` paces
   one frame per 20 ms into `queueLocalAudioFrame`.
-- `queueLocalAudioFrame` (transmit.go) picks one audible stream:
-  (1) the active group's running playback stream, (2) the first running
-  stream, (3) wake the first startable stream and arm the beep re-sleep
-  timer. Sends are non-blocking; a full buffer drops (counted), never
-  wedges the player. 0 allocs/op (`BenchmarkAnnouncerEnqueue`).
+- `Cue(c)` (link alert tones) and `Cancel()` share that slot.
+  `startTransmission` calls `Cancel` when a press goes on to transmit;
+  a pending request also makes `Run` skip the next frame.
+- `queueLocalAudioFrame` (transmit.go) refuses every frame while
+  `rt.Broadcasting` is set, so no announcement or cue plays into the mic
+  (a talk group selected mid-press is not spoken, during or after the
+  press: `endTransmission` calls `Cancel` before `Broadcasting` clears).
+  `playCue` returns early for the same reason. The start/stop beeps use `queueBeep`, which is not
+  gated, and a refused press plays the Denied cue with `Broadcasting`
+  false. Otherwise it picks one audible stream: (1) the active group's
+  running playback stream, (2) the first running stream, (3) wake the
+  first startable stream and arm the beep re-sleep timer. Sends are
+  non-blocking; a refused or full send drops (counted), never wedges the
+  player. 0 allocs/op (`BenchmarkAnnouncerEnqueue`).
 - The registry listener plays `KindSelected` only and skips `SourceInit`
   — boot is silent. Web mode gets no announcer (browser owns the
   speaker); it consumes `StreamTalkGroupEvents` instead.
@@ -1611,7 +1813,10 @@ type EventSource interface {
 ```
 
 Implementations: `OpenVLMSource`, `ROIPSource`, `NanoPTTSource`,
-`*WebEventSource`.
+`*WebEventSource`, `idleSource` (`none`), and the two Bluetooth sources.
+
+A source that also implements `control.OpenReporter` says when its device is
+open. `runHeadset` waits for that before it opens the sound card.
 
 ### `control.HIDDevice` / `control.HIDOpener` (control/openvlm.go)
 
@@ -1627,7 +1832,7 @@ type HIDOpener func(vendorID, productID uint16) (HIDDevice, error)
 - Production: `DefaultHIDOpener` initializes hidapi, opens the device,
   and wraps it in an unexported `hidDeviceWrapper` whose `Close` also
   calls `hid.Exit` so init/teardown stay balanced.
-- Test: `NewOpenVLMSourceWithOpener(opener, log)` injects a mock that
+- Test: `NewOpenVLMSourceWithOptions(log, OpenVLMOptions{…})` injects a mock that
   pre-loads HID report sequences.
 
 ### `control.Factory` / `control.ControlDeps` / Register / Lookup (control/source.go)
@@ -1715,10 +1920,15 @@ so `webaudio` never imports the parent and never sees a `*PortChannel`.
 4. **Add the canonical name** to `normalizeControlSource` in
    [device.go](device.go) so unknown casing/whitespace folds into it.
 
-5. **Add any new `CommsConfig` fields** required by the source and copy
+5. **Decide what else the name means**: `hasLocalAudio` in
+   [config.go](config.go) if the source comes without a sound card, and
+   `RoapiAvailable` in [device.go](device.go) if it works with ROAPI. By
+   default it has a sound card and no ROAPI.
+
+6. **Add any new `CommsConfig` fields** required by the source and copy
    them in `NewComms`.
 
-6. **Write tests** under `internal/comms/control/my_source_test.go` —
+7. **Write tests** under `internal/comms/control/my_source_test.go` —
    white-box (`package control`) so it can reach unexported state.
 
 `cfg.Validate()` will refuse to enable a source whose name is not in the
@@ -1729,7 +1939,7 @@ registry, so the `Enable` API surface fails fast for typos.
 The `Run` loop already handles `PTTDown` and `PTTUp` separately. To add
 hold-to-talk, emit `PTTDown` on the press edge and `PTTUp` on the
 release edge instead of `PTTToggle`. No changes to `Run`,
-`beginTransmission`, or `endTransmission` are required.
+`startTransmission`, or `endTransmission` are required.
 
 ### Replacing the codec
 
@@ -1785,12 +1995,15 @@ package, no mock framework).
 
 | Area | Package | Main test files |
 |---|---|---|
-| Top-level orchestration | `comms` | [comms_test.go](comms_test.go), [transmit_test.go](transmit_test.go), [receive_test.go](receive_test.go), [manager_test.go](manager_test.go), [service_test.go](service_test.go), [lifecycle_test.go](lifecycle_test.go), [snapshot_test.go](snapshot_test.go), [register_close_test.go](register_close_test.go), [control_register_test.go](control_register_test.go), [multiport_test.go](multiport_test.go), [integration_test.go](integration_test.go), [event_test.go](event_test.go), [bench_test.go](bench_test.go), [select_bench_test.go](select_bench_test.go), [localaudio_bench_test.go](localaudio_bench_test.go), [mocks_test.go](mocks_test.go) |
+| Top-level orchestration | `comms` | [comms_test.go](comms_test.go), [transmit_test.go](transmit_test.go), [receive_test.go](receive_test.go), [manager_test.go](manager_test.go), [service_test.go](service_test.go), [lifecycle_test.go](lifecycle_test.go), [snapshot_test.go](snapshot_test.go), [register_close_test.go](register_close_test.go), [control_register_test.go](control_register_test.go), [../openmanet/start_integration_test.go](../openmanet/start_integration_test.go) (the daemon's start, tag `integration`), [multiport_test.go](multiport_test.go), [integration_test.go](integration_test.go), [talker_test.go](talker_test.go), [headset_test.go](headset_test.go), [event_test.go](event_test.go), [bench_test.go](bench_test.go), [select_bench_test.go](select_bench_test.go), [localaudio_bench_test.go](localaudio_bench_test.go), [mocks_test.go](mocks_test.go) |
+| ROAPI in the runtime | `comms` | [radio_test.go](radio_test.go), [roapi_runtime_test.go](roapi_runtime_test.go), [roapi_available_test.go](roapi_available_test.go) |
+| ROAPI, the whole path | `comms_test` | [roapi_e2e_test.go](roapi_e2e_test.go) (tag `integration`), [export_test.go](export_test.go), [testutil/roapidevice](../testutil/roapidevice/) |
+| ROAPI engine | `roapi` | [roapi/engine_test.go](roapi/engine_test.go), [roapi/uplink_test.go](roapi/uplink_test.go), [roapi/downlink_test.go](roapi/downlink_test.go), [roapi/framequeue_test.go](roapi/framequeue_test.go) |
 | Talk group announcements | `announce` | [announce/announce_test.go](announce/announce_test.go), [announce/ogg_test.go](announce/ogg_test.go) |
 | Broadcast encoder + Init | `audio` | [audio/encoder_test.go](audio/encoder_test.go), [audio/mocks_test.go](audio/mocks_test.go) |
 | Pools + RMS energy | `audiopool` | [audiopool/audiopool_test.go](audiopool/audiopool_test.go) |
 | Opus wrapper | `codec` | [codec/opus_test.go](codec/opus_test.go) |
-| PTT backends + gate | `control` | [control/openvlm_test.go](control/openvlm_test.go), [control/roip_test.go](control/roip_test.go), [control/web_event_source_test.go](control/web_event_source_test.go), [control/source_test.go](control/source_test.go), [control/half_duplex_gate_test.go](control/half_duplex_gate_test.go) |
+| PTT backends + gate | `control` | [control/openvlm_test.go](control/openvlm_test.go), [control/roip_test.go](control/roip_test.go), [control/web_event_source_test.go](control/web_event_source_test.go), [control/idle_test.go](control/idle_test.go), [control/source_test.go](control/source_test.go), [control/half_duplex_gate_test.go](control/half_duplex_gate_test.go) |
 | Device discovery | `device` | [device/cm108_test.go](device/cm108_test.go), [device/alsa_test.go](device/alsa_test.go) |
 | GPIO hardware selector | `gpio` | [gpio/selector_test.go](gpio/selector_test.go) (fake `lineGroup` via `openFn` seam — every test runs hardware-free) |
 | RTP session, jitter, transport | `rtp` | [rtp/session_test.go](rtp/session_test.go), [rtp/jitter_test.go](rtp/jitter_test.go), [rtp/transport_test.go](rtp/transport_test.go), [rtp/fuzz_test.go](rtp/fuzz_test.go), [rtp/mocks_test.go](rtp/mocks_test.go) |
@@ -1868,18 +2081,18 @@ assert the sum of writes seen by both impls equals the goroutine count.
 
 ### Testing OpenVLM without hardware
 
-`OpenVLMSource` accepts a `HIDOpener` function via
-`NewOpenVLMSourceWithOpener`. Tests provide a factory returning a mock
+`OpenVLMSource` accepts a `HIDPathOpener` and a `DeviceBinder` via
+`NewOpenVLMSourceWithOptions`. Tests provide a factory returning a mock
 `HIDDevice` pre-loaded with deterministic GPIO3 sequences:
 
 ```go
-opener := func(_, _ uint16) (control.HIDDevice, error) {
+opener := func(string) (control.HIDDevice, error) {
     return &mockHIDDevice{reports: [][]byte{
         {0, 0x00, 0x04, 0, 0},  // IR1 bit 2 HIGH → PTTDown
         {0, 0x00, 0x00, 0, 0},  // IR1 bit 2 LOW  → PTTUp
     }}, nil
 }
-src := control.NewOpenVLMSourceWithOpener(opener, zerolog.Nop())
+src := control.NewOpenVLMSourceWithOptions(zerolog.Nop(), control.OpenVLMOptions{Opener: opener, Binder: binder})
 ```
 
 `mockHIDDevice` lives in [control/openvlm_test.go](control/openvlm_test.go)
@@ -1888,16 +2101,15 @@ exercises both the COS and VOX paths against the same mock).
 
 ### Testing transmission timing
 
-`beginTransmission` calls `time.Sleep(cfg.transmitSettleWait(rt))`
-once. The settle wait is the greater of `cfg.pttStartDelay()` (default
+`startTransmission` returns a timer of `cfg.transmitSettleWait(rt)`, and
+the loop opens the gate when it fires. The settle wait is the greater of `cfg.pttStartDelay()` (default
 50 ms; configurable via `PttStartDelayMs`; set to a negative value to
 skip entirely) and `rt.PlaybackOutputLatency + 20 ms beep + 20 ms
 margin`. The second term keeps the start tone from leaking into the
 transmitted RTP stream via acoustic or device sidetone coupling between
-the speaker and the mic. Tests that need to observe the post-sleep
-state either set `PttStartDelayMs = -1` (which short-circuits both
+the speaker and the mic. Tests that need to observe the state after it either set `PttStartDelayMs = -1` (which short-circuits both
 contributions) or wait long enough to step over the configured floor.
-The sleep is a deliberate hardware-settle window, not a synchronization
+The wait is a deliberate hardware-settle window, not a synchronization
 primitive.
 
 ### Testing Run() dispatch
@@ -1916,3 +2128,99 @@ defer cancel()
 go cfg.Run(ctx, rt, src)
 // assert rt.Broadcasting and mock stream call counts
 ```
+
+---
+
+## 14. Radio over API
+
+ROAPI lets one external radio device exchange voice with the mesh and with the
+headset. [docs/roapi.md](../../docs/roapi.md) is the protocol, and the
+[README](README.md#radio-over-api-roapi) says how the node behaves. This section
+is about how the parts fit together.
+
+```
+ device ── StreamAudio (HTTP/2) ── handlers.RoapiService
+                                        │ Session: Deliver / Next
+                                        ▼
+                                   roapi.Engine          one goroutine
+                                        │ Deps
+        ┌───────────────┬───────────────┼────────────────┬─────────────────┐
+        ▼               ▼               ▼                ▼                 ▼
+   Claim/Release      Send            Mesh            Headset           Speaker
+   claimTx,        sendDevice-     meshSource      headsetSource     headsetSpeaker
+   releaseTx       Frame           one per port    radio.mic         radio.speaker
+        │               │               │                ▲                 │
+        ▼               ▼               ▼                │                 ▼
+     txHolder     Encoder, then    pc.radioJitter,  hearMicrophone,   playRadio, in
+                  sendToAllPorts   pc.radioDecoder  the encoder's     the playback
+                                                    OnFrame hook      callback
+```
+
+### Division of work
+
+- **`handlers.RoapiService`** ([server/handlers/roapi.go](../openmanet/server/handlers/roapi.go))
+  translates between the messages of the RPC and those of the engine, and ends
+  the stream. It decides nothing about talks. The stream has a route of its own
+  in the API server, which skips the login. It asks for the device token only
+  while `comms.roapi.requireToken` and `auth.enable` are on: once when the call
+  comes in, and again after the hello, when the handler has its engine. The save
+  that turns the setting on then restarts comms, so no session without a token
+  outlives it.
+- **`roapi.Engine`** holds the sessions, the talk rules, the limits and the
+  counters. `Engine.Run` is the only goroutine that touches the state of a talk
+  and the only caller of `Deps`, every `Source` and the `Speaker`, so no talk rule
+  needs a lock. While a device is connected it wakes every 20 ms, and without
+  one not at all.
+- **[radio.go](radio.go)** gives the engine what it needs of the runtime. The
+  engine never imports `comms`.
+
+### From the device
+
+The engine asks `Deps.Claim` once per talk. Each frame then goes through
+`sendDeviceFrame` (encode with `rt.Encoder`, `sendToAllPorts`) and into
+`radio.speaker`. `playRadio` takes it out again in the playback callback of
+`rt.radioPort()`, the active talk group's port if receive is on there. The voice
+plays to its end after the talk, and mesh audio that arrives on that port in the
+meantime is dropped, as it is during the talk.
+
+### To the device
+
+The engine takes one frame from each source for every 20 ms that have passed, at
+most five at once after a stall. The first source with real voice gets the talk.
+Frames that Opus made up for lost packets keep a talk going for less than
+200 ms and never start one.
+
+`meshSource` has a jitter buffer and a decoder of its own per port, because the
+speaker reads `pc.Jitter` at another pace, or not at all when there is no headset.
+`headsetSource` reads `radio.mic`, which `hearMicrophone` fills on the encode
+loop after the gain and right before Opus. It only copies, so the device can never
+delay the headset's way to the mesh.
+
+What nobody reads is not filled: `radio.deviceOn` and `radio.headsetOn` say who
+listens, and a change empties the buffers first. `RxPushed` and the FEC adapter
+follow `pc.Jitter` while there is a headset, and otherwise `radioJitter`.
+
+### The headset comes and goes
+
+`Run` calls `runHeadset` instead of `runEventLoop` when `headsetOptional()` is
+true: ROAPI is active and the source has a sound card. Each round builds a new
+`headset` with a new source, waits until the button's device is open
+(`control.OpenReporter`), opens the sound card, and waits for the microphone's
+first frame. Closing it ends only the headset's transmission. The next round
+begins `audioRecoveryInterval` (10 s) later. After the first failure the source,
+the sound code and the mixer's startup re-apply log at debug level (`quietLog`),
+or a node without a headset would fill its log.
+
+### Shutdown
+
+`Run` cancels the engine and waits for it. The engine ends an open talk, gives
+the transmission back, and ends the session with `ErrStopped`, which the device
+sees as `Unavailable`. When the daemon stops, `stopAPI` ends comms before the
+API server, whose shutdown would otherwise wait 10 s for the open stream.
+
+### Tests of the whole path
+
+[roapi_e2e_test.go](roapi_e2e_test.go) runs the real manager, `Run`, Opus and API
+server on fake time (`testing/synctest`). Only the edges are fakes.
+[testutil/roapidevice](../testutil/roapidevice/) is a device that follows
+[docs/roapi.md](../../docs/roapi.md): a change of the protocol changes it as well.

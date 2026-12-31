@@ -1,8 +1,8 @@
 package config
 
 import (
+	"errors"
 	"fmt"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -256,60 +256,38 @@ func (c *Config) PersistScannerConfig(s ScannerSettings) error {
 		return fmt.Errorf("invalid scanner mode %q", s.Mode)
 	}
 
-	c.persistMu.Lock()
-	defer c.persistMu.Unlock()
+	setScanner := func(doc *yaml.Node) error {
+		if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+			return errors.New("unexpected YAML structure: expected a mapping document")
+		}
 
-	filePath := c.v.ConfigFileUsed()
-	if filePath == "" {
-		return fmt.Errorf("no config file path configured")
+		m, err := findOrCreateMapping(doc.Content[0], "scanner")
+		if err != nil {
+			return err
+		}
+
+		setScalarWithTag(m, "enable", strconv.FormatBool(s.Enable), "!!bool")
+		setScalarWithTag(m, "mode", s.Mode, yamlStrTag)
+		setScalarWithTag(m, "manualSite", s.ManualSite, yamlStrTag)
+		setSequence(m, "states", s.States)
+		setScalarWithTag(m, "hysteresisKm", strconv.FormatFloat(s.HysteresisKm, 'f', -1, 64), "!!float")
+		setScalarWithTag(m, "positionStaleAfter", s.PositionStaleAfter.String(), yamlStrTag)
+		setScalarWithTag(m, "aircraftStaleAfter", s.AircraftStaleAfter.String(), yamlStrTag)
+		setScalarWithTag(m, "decodeStaleAfter", s.DecodeStaleAfter.String(), yamlStrTag)
+
+		return nil
 	}
 
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		return fmt.Errorf("reading config file: %w", err)
-	}
-
-	var doc yaml.Node
-
-	if err = yaml.Unmarshal(data, &doc); err != nil {
-		return fmt.Errorf("parsing config file: %w", err)
-	}
-
-	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
-		return fmt.Errorf("unexpected YAML structure: expected a mapping document")
-	}
-
-	m := findOrCreateMapping(doc.Content[0], "scanner")
-	setScalarWithTag(m, "enable", strconv.FormatBool(s.Enable), "!!bool")
-	setScalarWithTag(m, "mode", s.Mode, yamlStrTag)
-	setScalarWithTag(m, "manualSite", s.ManualSite, yamlStrTag)
-	setSequence(m, "states", s.States)
-	setScalarWithTag(m, "hysteresisKm", strconv.FormatFloat(s.HysteresisKm, 'f', -1, 64), "!!float")
-	setScalarWithTag(m, "positionStaleAfter", s.PositionStaleAfter.String(), yamlStrTag)
-	setScalarWithTag(m, "aircraftStaleAfter", s.AircraftStaleAfter.String(), yamlStrTag)
-	setScalarWithTag(m, "decodeStaleAfter", s.DecodeStaleAfter.String(), yamlStrTag)
-
-	out, err := yaml.Marshal(&doc)
-	if err != nil {
-		return fmt.Errorf("marshaling config: %w", err)
-	}
-
-	//nolint:gosec // config file permissions match the original file
-	if err = os.WriteFile(filePath, out, 0644); err != nil {
-		return fmt.Errorf("writing config file: %w", err)
-	}
-
-	c.v.Set("scanner.enable", s.Enable)
-	c.v.Set("scanner.mode", s.Mode)
-	c.v.Set("scanner.manualSite", s.ManualSite)
-	c.v.Set("scanner.states", slices.Clone(s.States))
-	c.v.Set("scanner.hysteresisKm", s.HysteresisKm)
-	c.v.Set("scanner.positionStaleAfter", s.PositionStaleAfter.String())
-	c.v.Set("scanner.aircraftStaleAfter", s.AircraftStaleAfter.String())
-	c.v.Set("scanner.decodeStaleAfter", s.DecodeStaleAfter.String())
-	c.reload()
-
-	return nil
+	return c.persist("scanner config", setScanner, map[string]any{
+		"scanner.enable":             s.Enable,
+		"scanner.mode":               s.Mode,
+		"scanner.manualSite":         s.ManualSite,
+		"scanner.states":             slices.Clone(s.States),
+		"scanner.hysteresisKm":       s.HysteresisKm,
+		"scanner.positionStaleAfter": s.PositionStaleAfter.String(),
+		"scanner.aircraftStaleAfter": s.AircraftStaleAfter.String(),
+		"scanner.decodeStaleAfter":   s.DecodeStaleAfter.String(),
+	})
 }
 
 // setSequence sets key in mapping to a block sequence of strings,

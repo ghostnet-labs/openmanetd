@@ -2,8 +2,10 @@ package comms
 
 import (
 	"context"
+	"sync"
 	"time"
 
+	"github.com/openmanet/openmanetd/internal/comms/announce"
 	"github.com/openmanet/openmanetd/internal/comms/audiopool"
 	"github.com/openmanet/openmanetd/internal/comms/control"
 	"github.com/openmanet/openmanetd/internal/config"
@@ -13,7 +15,7 @@ import (
 // CommsConfig.PttStartDelayMs is left unset (== 0). 50 ms is long enough
 // to let USB audio class capture devices commit their first DMA cycle
 // before the encoder starts pulling frames. The previous hard-coded
-// 200 ms was a conservative guess. The actual time beginTransmission
+// 200 ms was a conservative guess. The actual time startTransmission
 // sleeps may be larger than this value when the playback output latency
 // requires a longer beep settle window — see transmitSettleWait. To
 // skip the wait entirely (and accept the start-tone leak risk on
@@ -56,7 +58,7 @@ func (cfg *CommsConfig) pttStartDelay() time.Duration {
 	}
 }
 
-// transmitSettleWait returns the duration beginTransmission should
+// transmitSettleWait returns the duration startTransmission should
 // sleep between queueing the start-tone beep and calling
 // BroadcastStream.Start(). It is the greater of:
 //
@@ -162,7 +164,10 @@ func trySendPlaybackFrame(pc *PortChannel, frame []int16) bool {
 }
 
 // queueLocalAudioFrame queues one locally generated PCM frame (an
-// announcement) into a single audible playback stream. Preference:
+// announcement or link alert cue) into a single audible playback stream. While
+// the node is transmitting it refuses every frame and returns false, so nothing
+// plays into the mic; the start and stop beeps go through queueBeep, which is
+// not gated. Preference:
 //
 //  1. The active talk group's port, when its stream is running — the
 //     announcement should come out of the channel it announces.
@@ -181,6 +186,10 @@ func trySendPlaybackFrame(pc *PortChannel, frame []int16) bool {
 // player counts it) rather than wedge the player goroutine. Returns
 // whether a buffer accepted the frame.
 func (cfg *CommsConfig) queueLocalAudioFrame(rt *CommsRuntime, frame []int16) bool {
+	if rt.Broadcasting.Load() {
+		return false
+	}
+
 	if ch := int(rt.ActiveChannel.Load()); ch > 0 {
 		if port, err := config.TalkGroupPort(ch); err == nil {
 			for _, pc := range rt.Ports {
@@ -233,24 +242,65 @@ func (cfg *CommsConfig) isBroadcasting(rt *CommsRuntime) bool {
 
 func (cfg *CommsConfig) drainPlaybackBuffer(rt *CommsRuntime) {
 	for _, pc := range rt.Ports {
-		buf := pc.PlaybackBuffer
-		if buf == nil {
-			continue
-		}
+		drainFrames(pc.PlaybackBuffer)
+	}
+}
 
-		// Drain this port's buffer non-blockingly via a labeled break.
-	drain:
-		for {
-			select {
-			case <-buf:
-			default:
-				break drain
-			}
+// drainFrames discards every frame queued on buf without blocking. A nil buf
+// (a port with no playback) has nothing to discard.
+func drainFrames(buf chan []int16) {
+	for {
+		select {
+		case <-buf:
+		default:
+			return
 		}
 	}
 }
 
-// beginTransmission prepares TX and plays the start-tone into the local
+// blockedNoPeers reports whether a PTT press must be refused because the
+// node hears no mesh peer. A connected radio device hears the press as well, so
+// with one nothing is refused. The setting is checked first, so with the block
+// off the probe is never consulted. Fails open: a nil watcher, a probe
+// error, or recent peer RTP all mean "not blocked".
+func (cfg *CommsConfig) blockedNoPeers(rt *CommsRuntime) bool {
+	return cfg.linkSettings().NoPeersBlock && !rt.hasDevice() && rt.Link.IsolatedNow()
+}
+
+// webAudioBlocked reports whether the no-peers block applies to browser audio:
+// the block is on and no peer is heard. The caller only asks while no
+// transmission is open. Asked once per frame, so it does not request a cache
+// refresh.
+func (cfg *CommsConfig) webAudioBlocked(rt *CommsRuntime) bool {
+	return cfg.linkSettings().NoPeersBlock && rt.Link.Isolated()
+}
+
+// playCue plays a link alert cue on the local speaker: through the
+// announcer when there is one, otherwise the stop beep stands in. Never
+// blocks: Cue is a latest-wins hand-off, and the fallback drains the
+// playback buffers before queueing its single frame. Called from the Run
+// goroutine (PTT refusal) and the watcher goroutine (link restored).
+//
+// No cue plays while transmitting. A refused press calls this before
+// Broadcasting is ever set, so the Denied cue is unaffected. A restored cue can
+// arrive after a press (the watcher checks Busy before calling OnRestored), and
+// the fallback would then drain the start beep.
+func (cfg *CommsConfig) playCue(rt *CommsRuntime, c announce.Cue) {
+	if rt.Broadcasting.Load() {
+		return
+	}
+
+	if rt.Announcer != nil {
+		rt.Announcer.Cue(c)
+
+		return
+	}
+
+	cfg.drainPlaybackBuffer(rt)
+	cfg.queueBeep(rt, rt.BeepBufferStop)
+}
+
+// startTransmission prepares TX and plays the start-tone into the local
 // speaker. The gate opens immediately only when the settle wait is disabled.
 // A non-nil returned timer is owned by the caller, which must stop it on
 // release/shutdown and call openTXGate after it fires. Run keeps this wait
@@ -262,8 +312,8 @@ func (cfg *CommsConfig) drainPlaybackBuffer(rt *CommsRuntime) {
 // frames to the Opus encoder + RTP send pipeline. When the gate is closed
 // the capture callback still runs (the VOX tap continues to observe mic
 // frames) but encoded frames never hit the wire.
-func (cfg *CommsConfig) beginTransmission(ctx context.Context, rt *CommsRuntime) *time.Timer {
-	if ctx.Err() != nil {
+func (cfg *CommsConfig) startTransmission(ctx context.Context, rt *CommsRuntime) *time.Timer {
+	if ctx.Err() != nil || !cfg.transmissionAllowed() {
 		return nil
 	}
 
@@ -281,7 +331,27 @@ func (cfg *CommsConfig) beginTransmission(ctx context.Context, rt *CommsRuntime)
 		return nil
 	}
 
-	rt.Broadcasting.Store(true)
+	// No mesh peer heard: refuse before Broadcasting is set, so the TX gate
+	// never opens and the matching release is a silent no-op. No settle
+	// wait: nothing is transmitted, and the cue should play at once.
+	//
+	// Web mode is decided once, by the SendPTTEvent handler, which can tell
+	// the client. Refusing again here could not.
+	if rt.WebBridge == nil && cfg.blockedNoPeers(rt) {
+		rt.Link.NotePTTBlocked()
+		cfg.Log.Info().Msg("PTTDown refused; no mesh peers heard")
+		cfg.playCue(rt, announce.CueNoPeers)
+
+		return nil
+	}
+
+	// After every check that can ignore the press. From here on the headset holds the
+	// transmission, also while the start tone settles, until releaseTx.
+	if !rt.claimTx(talkerHeadset) {
+		cfg.Log.Debug().Msg("PTTDown ignored; the radio device has just started to transmit")
+
+		return nil
+	}
 
 	// Web mode: the browser provides its own audio I/O and UI feedback,
 	// so skip beep tones, playback drain, and capture-gate management.
@@ -292,7 +362,20 @@ func (cfg *CommsConfig) beginTransmission(ctx context.Context, rt *CommsRuntime)
 	}
 
 	cfg.Log.Debug().Msg("Begin transmission: playing start tone and preparing TX gate")
+
+	// Stop any cue or talk group announcement in flight, so it neither
+	// overlaps the start beep nor plays into the mic once the gate opens.
+	// Only on this path: a refused press plays the Denied cue, which replaces
+	// whatever was playing.
+	rt.Announcer.Cancel()
 	cfg.drainPlaybackBuffer(rt)
+
+	// Nor may the end of the radio device's last talk play after this one. No more of it
+	// comes: the device gives the transmission back only after its last frame.
+	if rt.radio != nil {
+		rt.radio.speaker.Clear()
+	}
+
 	cfg.queueBeep(rt, rt.BeepBufferStart)
 
 	// Settle window before the TX gate opens. Holds the gate closed
@@ -314,19 +397,27 @@ func (cfg *CommsConfig) beginTransmission(ctx context.Context, rt *CommsRuntime)
 // openTXGate completes a pending start only while the run and press are live.
 func (cfg *CommsConfig) openTXGate(ctx context.Context, rt *CommsRuntime) {
 	if ctx.Err() != nil {
-		rt.Broadcasting.Store(false)
+		rt.releaseTx(talkerHeadset)
 
 		return
 	}
 
-	if !rt.Broadcasting.Load() {
+	// Not Broadcasting: the radio device may have taken over since the press.
+	if rt.transmitting() != talkerHeadset {
 		return
 	}
 
 	bs := rt.Broadcast()
 	if bs == nil {
 		cfg.Log.Error().Msg("BroadcastStream is nil; cannot begin transmission")
-		rt.Broadcasting.Store(false)
+		rt.releaseTx(talkerHeadset)
+
+		return
+	}
+
+	// Consent/readiness may have changed while the start tone was settling.
+	if !cfg.transmissionAllowed() {
+		cfg.stopTransmissionQuietly(rt)
 
 		return
 	}
@@ -353,15 +444,28 @@ func (p *pendingPTTStart) cancel() {
 }
 
 func (p *pendingPTTStart) begin(ctx context.Context, cfg *CommsConfig, rt *CommsRuntime) {
-	if timer := cfg.beginTransmission(ctx, rt); timer != nil {
+	if timer := cfg.startTransmission(ctx, rt); timer != nil {
 		p.cancel()
 		p.timer = timer
 		p.ready = timer.C
 	}
 }
 
-// handlePTTEvent runs only on the Run goroutine, which also owns pending.
-func (cfg *CommsConfig) handlePTTEvent(ctx context.Context, rt *CommsRuntime, pending *pendingPTTStart, ev control.PTTEvent) {
+// dispatchPTT runs only on the goroutine that owns pending: Run's, or that of
+// runHeadset, which Run waits for.
+func (cfg *CommsConfig) dispatchPTT(ctx context.Context, rt *CommsRuntime, pending *pendingPTTStart, ev control.PTTEvent) {
+	if cfg.usesBluetooth() && cfg.BluetoothSession != nil {
+		cfg.BluetoothSession.ObservePTT(ev == control.PTTDown)
+	}
+
+	// Setup reports physical presses but cannot open the capture TX gate.
+	if !cfg.transmissionAllowed() {
+		pending.cancel()
+		cfg.stopTransmissionQuietly(rt)
+
+		return
+	}
+
 	switch ev {
 	case control.PTTDown:
 		pending.begin(ctx, cfg, rt)
@@ -395,7 +499,7 @@ func (p *pendingPTTStart) finish(ctx context.Context, cfg *CommsConfig, rt *Comm
 			return false
 		}
 
-		cfg.handlePTTEvent(ctx, rt, p, ev)
+		cfg.dispatchPTT(ctx, rt, p, ev)
 
 		// An ignored repeated press must not extend the original delay.
 		// Retry readiness after draining queued events, without allocating
@@ -415,6 +519,7 @@ func (p *pendingPTTStart) finish(ctx context.Context, cfg *CommsConfig, rt *Comm
 // endTransmission closes the TX gate on the always-on capture stream and
 // plays the stop-tone. The capture stream itself keeps running after
 // endTransmission so the VOX tap (if any) continues to observe the mic.
+// It ends only the headset's transmission and leaves the radio device's alone.
 func (cfg *CommsConfig) endTransmission(rt *CommsRuntime) {
 	if !rt.Broadcasting.Load() {
 		cfg.Log.Debug().Msg("PTTUp ignored; mic already idle")
@@ -422,10 +527,16 @@ func (cfg *CommsConfig) endTransmission(rt *CommsRuntime) {
 		return
 	}
 
+	if !rt.headsetMayEnd() {
+		cfg.Log.Debug().Msg("PTTUp ignored; the radio device is transmitting")
+
+		return
+	}
+
 	// Web mode: skip capture-gate management and beep tones.
 	if rt.WebBridge != nil {
 		cfg.Log.Debug().Msg("End web transmission")
-		rt.Broadcasting.Store(false)
+		rt.releaseTx(talkerHeadset)
 
 		return
 	}
@@ -438,16 +549,22 @@ func (cfg *CommsConfig) endTransmission(rt *CommsRuntime) {
 		bs.SetTxEnabled(false)
 	}
 
+	// Drop an announcement or cue requested mid-press before Broadcasting
+	// clears: the player kept pacing it out while the gate refused its
+	// frames, and its tail must not play after the release.
+	rt.Announcer.Cancel()
 	cfg.drainPlaybackBuffer(rt)
 	cfg.queueBeep(rt, rt.BeepBufferStop)
 
-	rt.Broadcasting.Store(false)
+	rt.releaseTx(talkerHeadset)
 }
 
 // Run is the main event loop. It starts a receiveLoop goroutine for every
 // Receive-capable port plus a single halfDuplexDecayLoop that clears the
 // cached RemoteRxActive flag when every gate has gone quiet, then blocks
-// dispatching PTT events until ctx is canceled.
+// dispatching PTT events until ctx is canceled. With ROAPI it runs the engine
+// as well, and returns only when that has stopped. A headset that may be missing
+// is left to runHeadset, and src is not used then.
 func (cfg *CommsConfig) Run(parentCtx context.Context, rt *CommsRuntime, src control.EventSource) {
 	// Run owns the loops it spawns: derive a context canceled when Run
 	// returns for any reason — parent cancellation or the event source
@@ -459,7 +576,17 @@ func (cfg *CommsConfig) Run(parentCtx context.Context, rt *CommsRuntime, src con
 	defer cancel()
 	// Device loss closes the event channel without necessarily delivering
 	// PTTUp. Close the capture gate before Start tears down audio resources.
-	defer cfg.endTransmission(rt)
+	defer cfg.stopTransmissionQuietly(rt)
+	// Check lost permission even when the accessory cannot deliver a release.
+	// RTP itself is gated on every send; this tick resets the capture/UI state.
+	var consentC <-chan time.Time
+
+	if cfg.usesBluetooth() {
+		consentTick := time.NewTicker(100 * time.Millisecond)
+		defer consentTick.Stop()
+
+		consentC = consentTick.C
+	}
 
 	for _, pc := range rt.Ports {
 		if pc.Receiver != nil {
@@ -473,10 +600,37 @@ func (cfg *CommsConfig) Run(parentCtx context.Context, rt *CommsRuntime, src con
 		go rt.FECAdapter.Run(ctx)
 	}
 
+	if rt.Link != nil {
+		go rt.Link.Run(ctx)
+	}
+
+	if rt.Roapi != nil {
+		stopEngine := cfg.startEngine(ctx, cancel, rt)
+		defer stopEngine()
+	}
+
+	if cfg.headsetOptional() {
+		cfg.runHeadset(ctx, rt)
+
+		return
+	}
+
 	events := src.Events(ctx)
 
-	var pendingStart pendingPTTStart
-	defer pendingStart.cancel()
+	if cfg.usesBluetooth() {
+		defer func() {
+			cfg.stopTransmissionQuietly(rt)
+
+			if cfg.BluetoothSession != nil {
+				cfg.BluetoothSession.ObservePTT(false)
+			}
+
+			cancel()
+
+			for range events {
+			} // Join Bluetooth workers before hardware teardown.
+		}()
+	}
 
 	if aux, ok := src.(control.AuxEventSource); ok && cfg.AuxHandler != nil {
 		// The aux pump deliberately runs on the parent context, not the
@@ -488,19 +642,62 @@ func (cfg *CommsConfig) Run(parentCtx context.Context, rt *CommsRuntime, src con
 		go cfg.runAuxPump(parentCtx, aux)
 	}
 
+	cfg.runEventLoop(ctx, rt, src, events, consentC)
+}
+
+// startEngine runs the ROAPI engine until ctx ends or stop is called. cancel must end
+// ctx. stop returns once the engine has: a talk is over by then, the transmission given
+// back, and the device told why its session ended.
+func (cfg *CommsConfig) startEngine(ctx context.Context, cancel context.CancelFunc, rt *CommsRuntime) (stop func()) {
+	var running sync.WaitGroup
+
+	running.Go(func() {
+		// The engine ends only with ctx. Should that ever change, comms has to end too:
+		// the node would look healthy and refuse every device.
+		defer func() {
+			if ctx.Err() == nil {
+				cfg.Log.Error().Msg("comms: Radio over API ended by itself; comms stops")
+			}
+
+			cancel()
+		}()
+
+		rt.Roapi.Run(ctx)
+	})
+
+	return func() {
+		cancel()
+		running.Wait()
+	}
+}
+
+func (cfg *CommsConfig) runEventLoop(ctx context.Context, rt *CommsRuntime, src control.EventSource, events <-chan control.PTTEvent, consentC <-chan time.Time) {
+	var speakerVolumes <-chan int
+	if volumes, ok := src.(control.SpeakerVolumeEventSource); ok {
+		speakerVolumes = volumes.SpeakerVolumes()
+	}
+
+	var channelSteps <-chan int
+	if channels, ok := src.(control.ChannelEventSource); ok {
+		channelSteps = channels.ChannelEvents()
+	}
+
+	var pendingStart pendingPTTStart
+	defer pendingStart.cancel()
+
 	// In-run audio recovery: when hardware audio failed at startup (or the
-	// device was absent), periodically re-attempt init. Disabled in web
-	// mode, when audio is already up, or when the interval is unset (<= 0,
-	// the zero value used by unit tests). An unarmed rec.c is nil; a
-	// receive from a nil channel blocks forever, so the case is inert.
-	// Single attempt per tick on this goroutine — bounded by design.
+	// device was absent), periodically re-attempt init. Disabled without
+	// local audio (web and none), when audio is already up, or when the
+	// interval is unset (<= 0, the zero value used by unit tests). An unarmed
+	// rec.c is nil; a receive from a nil channel blocks forever, so the case
+	// is inert. Single attempt per tick on this goroutine — bounded by design.
 	// Accepted tradeoff: tryAudioRecovery is not ctx-aware, so ctx
 	// cancellation during an in-flight ALSA open leaves shutdown waiting
 	// behind that one attempt before Run can return.
 	rec := audioRecovery{interval: cfg.audioRecoveryInterval}
 	defer rec.disarm()
 
-	if cfg.ControlSource != controlSourceWeb && rt.Broadcast() == nil {
+	if cfg.hasLocalAudio() && rt.Broadcast() == nil {
 		rec.arm()
 	}
 
@@ -531,6 +728,14 @@ func (cfg *CommsConfig) Run(parentCtx context.Context, rt *CommsRuntime, src con
 			if !pendingStart.finish(ctx, cfg, rt, events) {
 				return
 			}
+		case reply := <-cfg.testToneC:
+			reply <- cfg.playBluetoothTestTone(rt)
+		case <-consentC:
+			if !cfg.bluetoothConnectionAllowed() {
+				return
+			}
+
+			cfg.endWithoutConsent(rt, &pendingStart)
 		case <-rec.c:
 			rec.attempts++
 
@@ -541,13 +746,43 @@ func (cfg *CommsConfig) Run(parentCtx context.Context, rt *CommsRuntime, src con
 			bindC = binder.Changed()
 
 			cfg.reconcileAudioBinding(rt, binder, &rec)
+		case gain, ok := <-speakerVolumes:
+			if !ok {
+				speakerVolumes = nil
+
+				continue
+			}
+
+			cfg.updateBluetoothVolume(rt, gain)
+		case step, ok := <-channelSteps:
+			if !ok {
+				channelSteps = nil
+
+				continue
+			}
+
+			cfg.selectBluetoothChannel(rt, step)
 		case ev, ok := <-events:
 			if !ok {
 				return
 			}
 
-			cfg.handlePTTEvent(ctx, rt, &pendingStart, ev)
+			cfg.dispatchPTT(ctx, rt, &pendingStart, ev)
 		}
+	}
+}
+
+// endWithoutConsent ends an open transmission that is no longer allowed.
+func (cfg *CommsConfig) endWithoutConsent(rt *CommsRuntime, pending *pendingPTTStart) {
+	if !cfg.transmissionAllowed() && rt.Broadcasting.Load() {
+		pending.cancel()
+		cfg.stopTransmissionQuietly(rt)
+	}
+}
+
+func (cfg *CommsConfig) selectBluetoothChannel(rt *CommsRuntime, step int) {
+	if err := cfg.stepBluetoothChannel(rt, step); err != nil {
+		cfg.Log.Warn().Err(err).Msg("Bluetooth channel selection failed")
 	}
 }
 
@@ -570,4 +805,25 @@ func (cfg *CommsConfig) runAuxPump(ctx context.Context, aux control.AuxEventSour
 			cfg.AuxHandler.Handle(ctx, ev)
 		}
 	}
+}
+
+func (cfg *CommsConfig) updateBluetoothVolume(rt *CommsRuntime, gain int) {
+	if cfg.usesBluetooth() && cfg.bluetoothConnectionAllowed() {
+		for _, pc := range rt.Ports {
+			if pc.setBluetoothVolume(gain) {
+				break
+			}
+		}
+	}
+}
+
+func (cfg *CommsConfig) playBluetoothTestTone(rt *CommsRuntime) error {
+	if !cfg.bluetoothConnectionAllowed() || rt.Broadcast() == nil || rt.Broadcasting.Load() {
+		return ErrNotRunning
+	}
+
+	cfg.drainPlaybackBuffer(rt)
+	cfg.queueBeep(rt, rt.BeepBufferStart)
+
+	return nil
 }

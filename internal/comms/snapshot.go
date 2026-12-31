@@ -6,6 +6,8 @@ import (
 	"github.com/openmanet/openmanetd/internal/comms/control"
 	"github.com/openmanet/openmanetd/internal/comms/device"
 	"github.com/openmanet/openmanetd/internal/comms/gpio"
+	"github.com/openmanet/openmanetd/internal/comms/linkwatch"
+	"github.com/openmanet/openmanetd/internal/comms/roapi"
 	"github.com/openmanet/openmanetd/internal/comms/rtp"
 	"github.com/openmanet/openmanetd/internal/comms/webaudio"
 )
@@ -17,12 +19,14 @@ import (
 type CommsSnapshot struct {
 	ControlSource string         `json:"control_source"`
 	Ports         []PortSnapshot `json:"ports"`
+
 	// DeviceBinding is the paired CM108/OpenVLM HID + ALSA device state
 	// (zeros, alsa_card -1, outside the openvlm and roip control sources).
-	DeviceBinding    device.BindingSnapshot     `json:"device_binding"`
-	BroadcastEncoder audio.AudioEncoderSnapshot `json:"broadcast_encoder"`
-	FECAdapter       FECAdapterSnapshot         `json:"fec_adapter"`
-	WebBridge        webaudio.BridgeSnapshot    `json:"web_bridge"`
+	DeviceBinding device.BindingSnapshot `json:"device_binding"`
+
+	// LinkWatch is the mesh link watcher section (state "unknown" before the
+	// first successful probe, or when comms is down or no watcher is wired).
+	LinkWatch linkwatch.Snapshot `json:"link_watch"`
 	// Announcer is the voice-announcement player section.
 	Announcer announce.Snapshot `json:"announcer"`
 	// GPIOSelector is the hardware selector section (zeros off-Raven).
@@ -30,6 +34,14 @@ type CommsSnapshot struct {
 	// VLMUSBFault is the OpenVLM host port fault section (zeros unless
 	// comms.vlmUsbFault.enable is set on a board that routes the line).
 	VLMUSBFault gpio.FaultSnapshot `json:"vlm_usb_fault"`
+
+	// Roapi is the Radio over API section (zeros without an engine).
+	Roapi roapi.Snapshot `json:"roapi"`
+
+	BroadcastEncoder audio.AudioEncoderSnapshot `json:"broadcast_encoder"`
+	WebBridge        webaudio.BridgeSnapshot    `json:"web_bridge"`
+	FECAdapter       FECAdapterSnapshot         `json:"fec_adapter"`
+
 	// ActiveTalkgroup is the 1-based active talk group (0 when nothing
 	// has been selected yet or comms is down).
 	ActiveTalkgroup int `json:"active_talkgroup"`
@@ -61,8 +73,8 @@ type PortSnapshot struct {
 	// (0-6, derived by the kernel from IP_TOS) when the SO_PRIORITY
 	// setsockopt failed and the socket is running TOS-only.
 	QoSSOPriority int `json:"qos_so_priority"`
-	// PlaybackUnderruns counts playback-side decode failures that the
-	// port audio callback had to recover from via PLC.
+	// PlaybackUnderruns counts packets for the speaker that could neither be
+	// decoded nor be covered by concealment. The speaker got silence.
 	PlaybackUnderruns int64 `json:"playback_underruns"`
 	// RxPkts is the monotonic count of successful ReadFromUDP returns on
 	// this port's receive socket (packets the kernel handed us).
@@ -74,7 +86,9 @@ type PortSnapshot struct {
 	RxParseErrs int64 `json:"rx_parse_errs"`
 	// RxPushed counts packets that PushWithSSRC accepted into the jitter
 	// buffer. In a healthy stream, RxPushed ≈ RxPkts - RxLoopback -
-	// RxParseErrs.
+	// RxParseErrs. While ROAPI is active it follows Jitter only while the
+	// headset is there, else the radio device's buffer only while a device
+	// is connected, else nothing is pushed.
 	RxPushed int64 `json:"rx_pushed"`
 	// RxPushRejected counts packets that PushWithSSRC rejected as stale,
 	// duplicate, or overflow. A sustained nonzero delta while
@@ -117,6 +131,7 @@ func (s *Service) Snapshot(dst *CommsSnapshot) {
 		dst.ControlSource = ""
 		dst.BroadcastEncoder = audio.AudioEncoderSnapshot{}
 		dst.WebBridge = webaudio.BridgeSnapshot{}
+		dst.FECAdapter = FECAdapterSnapshot{}
 		dst.Ports = dst.Ports[:0]
 		dst.ActiveTalkgroup = 0
 		dst.TalkgroupEventsDropped = 0
@@ -124,6 +139,8 @@ func (s *Service) Snapshot(dst *CommsSnapshot) {
 		dst.GPIOSelector = gpio.SelectorSnapshot{}
 		dst.VLMUSBFault = gpio.FaultSnapshot{}
 		dst.DeviceBinding = device.BindingSnapshot{ALSACard: device.NoCard}
+		dst.LinkWatch = linkwatch.Snapshot{State: linkwatch.StateUnknown.String()}
+		dst.Roapi = roapi.Snapshot{}
 
 		return
 	}
@@ -143,12 +160,15 @@ func (s *Service) Snapshot(dst *CommsSnapshot) {
 		dst.RemoteRxActive = false
 		dst.BroadcastEncoder = audio.AudioEncoderSnapshot{}
 		dst.WebBridge = webaudio.BridgeSnapshot{}
+		dst.FECAdapter = FECAdapterSnapshot{}
 		dst.Ports = dst.Ports[:0]
 		dst.ActiveTalkgroup = 0
 		dst.TalkgroupEventsDropped = 0
 		dst.Announcer = announce.Snapshot{}
 		dst.GPIOSelector = gpio.SelectorSnapshot{}
 		dst.VLMUSBFault = gpio.FaultSnapshot{}
+		dst.LinkWatch = linkwatch.Snapshot{State: linkwatch.StateUnknown.String()}
+		dst.Roapi = roapi.Snapshot{}
 
 		return
 	}
@@ -161,6 +181,9 @@ func (s *Service) Snapshot(dst *CommsSnapshot) {
 	rt.Announcer.Snapshot(&dst.Announcer)
 	rt.GPIOSel.Snapshot(&dst.GPIOSelector)
 	rt.VLMFault.Load().Snapshot(&dst.VLMUSBFault)
+	rt.Link.Snapshot(&dst.LinkWatch)
+	rt.Roapi.Snapshot(&dst.Roapi)
+	dst.Roapi.HeadsetOn = rt.radio != nil && rt.radio.headsetOn.Load()
 
 	// BroadcastStream is an interface. In production the live instance is
 	// always a *audio.BroadcastEncoder; test fakes may substitute a

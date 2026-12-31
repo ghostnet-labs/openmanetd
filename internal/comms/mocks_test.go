@@ -2,13 +2,19 @@ package comms
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"time"
 
+	"github.com/openmanet/openmanetd/internal/comms/audio"
+	"github.com/openmanet/openmanetd/internal/comms/audiopool"
 	"github.com/openmanet/openmanetd/internal/comms/control"
 	"github.com/openmanet/openmanetd/internal/comms/device"
+	"github.com/openmanet/openmanetd/internal/comms/linkwatch"
 )
 
 // ─── mockStream ───────────────────────────────────────────────────────────────
@@ -397,4 +403,327 @@ func (f *fakeFaultLines) isClosed() bool {
 	defer f.mu.Unlock()
 
 	return f.closed
+}
+
+// ─── fakeLinkProbe ───────────────────────────────────────────────────────────
+
+// fakeLinkProbe backs a LinkProbe. Counts returns the configured neighbor
+// count; Refresh counts refresh requests.
+type fakeLinkProbe struct {
+	mu        sync.Mutex // protects the fields below
+	neighbors int
+	refreshes int
+}
+
+func (p *fakeLinkProbe) counts(_ time.Duration) (linkwatch.Counts, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return linkwatch.Counts{Neighbors: p.neighbors, Reachable: p.neighbors}, nil
+}
+
+func (p *fakeLinkProbe) refresh() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.refreshes++
+}
+
+func (p *fakeLinkProbe) getRefreshes() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return p.refreshes
+}
+
+func (p *fakeLinkProbe) setNeighbors(n int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.neighbors = n
+}
+
+func (p *fakeLinkProbe) linkProbe() LinkProbe {
+	return LinkProbe{Counts: p.counts, Refresh: p.refresh}
+}
+
+// ─── fakeLinkClock ───────────────────────────────────────────────────────────
+
+// fakeLinkClock is the linkNow seam: a settable clock for the link watcher.
+type fakeLinkClock struct {
+	mu sync.Mutex // protects t
+	t  time.Time
+}
+
+func newFakeLinkClock() *fakeLinkClock {
+	return &fakeLinkClock{t: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
+}
+
+func (c *fakeLinkClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.t
+}
+
+func (c *fakeLinkClock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.t = c.t.Add(d)
+}
+
+// ─── fakeGatedEnqueue ────────────────────────────────────────────────────────
+
+// fakeGatedEnqueue is an announcer enqueue that parks the player inside every
+// call until the test releases it, so a test can act while a frame is in
+// flight.
+type fakeGatedEnqueue struct {
+	entered chan []int16  // unbuffered: one send per enqueue call
+	release chan struct{} // unbuffered: one receive lets one call return
+	stop    chan struct{} // closed by close; unblocks every later call
+}
+
+func newFakeGatedEnqueue() *fakeGatedEnqueue {
+	return &fakeGatedEnqueue{
+		entered: make(chan []int16),
+		release: make(chan struct{}),
+		stop:    make(chan struct{}),
+	}
+}
+
+func (g *fakeGatedEnqueue) enqueue(f []int16) bool {
+	select {
+	case g.entered <- f:
+	case <-g.stop:
+		return false
+	}
+
+	select {
+	case <-g.release:
+		return true
+	case <-g.stop:
+		return false
+	}
+}
+
+func (g *fakeGatedEnqueue) close() { close(g.stop) }
+
+// fakeBluetoothSession supplies explicit lifecycle consent to runtime tests.
+type fakeBluetoothSession struct {
+	mu        sync.Mutex // protects fields below
+	connected bool
+	active    bool
+	presses   []bool
+}
+
+func (f *fakeBluetoothSession) ConnectionAllowed() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.connected
+}
+func (f *fakeBluetoothSession) CanTransmit() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.connected && f.active
+}
+func (f *fakeBluetoothSession) ObservePTT(pressed bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.presses = append(f.presses, pressed)
+}
+
+func (f *fakeBluetoothSession) ObserveAudioReady(bool)   {}
+func (f *fakeBluetoothSession) ObserveButtonsReady(bool) {}
+func (f *fakeBluetoothSession) ObserveHFPReady(bool)     {}
+
+// ─── fakeChanReader ──────────────────────────────────────────────────────────
+
+// fakeChanReader is a PacketReader fed through a channel. It parks on channels
+// while it has nothing to deliver, so it works inside a synctest bubble, where
+// mockReader's polling loop would never let the bubble settle.
+type fakeChanReader struct {
+	packets chan mockPacket
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func newFakeChanReader() *fakeChanReader {
+	return &fakeChanReader{
+		packets: make(chan mockPacket),
+		closed:  make(chan struct{}),
+	}
+}
+
+func (f *fakeChanReader) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error) {
+	select {
+	case pkt := <-f.packets:
+		return copy(b, pkt.data), pkt.src, nil
+	case <-f.closed:
+		return 0, netip.AddrPort{}, net.ErrClosed
+	}
+}
+
+func (f *fakeChanReader) Close() error {
+	f.once.Do(func() { close(f.closed) })
+
+	return nil
+}
+
+// ─── fakeReader ──────────────────────────────────────────────────────────────
+
+// fakeReader is the network of one talk group: what the mesh says there, and what happens
+// when Start closes it.
+type fakeReader struct {
+	*fakeChanReader
+	onClose func()
+}
+
+func (r *fakeReader) Close() error {
+	r.onClose()
+
+	return r.fakeChanReader.Close()
+}
+
+// ─── fakeMarkEncoder ─────────────────────────────────────────────────────────
+
+// fakeMarkEncoder encodes a frame as its first sample, so that a test can tell
+// from a sent packet whose frame it was. Like a real encoder it must never be
+// used by two goroutines at once: calls has no lock on purpose, so that the race
+// detector reports it when that happens.
+type fakeMarkEncoder struct {
+	onEncode  func() // called in the middle of every encode, may be nil
+	encodeErr error
+	calls     int
+}
+
+func (f *fakeMarkEncoder) Encode(pcm []int16, data []byte) (int, error) {
+	return f.EncodeS16(pcm, data)
+}
+
+func (f *fakeMarkEncoder) EncodeS16(pcm []int16, out []byte) (int, error) {
+	f.calls++
+
+	if f.onEncode != nil {
+		f.onEncode()
+	}
+
+	if f.encodeErr != nil {
+		return 0, f.encodeErr
+	}
+
+	return binary.PutVarint(out, int64(pcm[0])), nil
+}
+
+func (f *fakeMarkEncoder) SetPacketLossPerc(int) error { return nil }
+func (f *fakeMarkEncoder) Close() error                { return nil }
+
+// ─── fakeHookSender ──────────────────────────────────────────────────────────
+
+// fakeHookSender is an RTPSender that calls onSend for every packet and keeps
+// nothing.
+type fakeHookSender struct{ onSend func(payload []byte) }
+
+func (f *fakeHookSender) Send(payload []byte) error {
+	f.onSend(payload)
+
+	return nil
+}
+
+// ─── fakeMic ─────────────────────────────────────────────────────────────────
+
+// micSample is every sample of a frame from fakeMic.
+const micSample = 1000
+
+// fakeMic is the sound card under a real audio.BroadcastEncoder. Every Start
+// delivers one frame of micSample, on the caller's goroutine.
+type fakeMic[Info any] struct{ onFrame func([]int16) }
+
+func (m *fakeMic[Info]) Start() error {
+	frame := make([]int16, audiopool.FrameSize)
+	for i := range frame {
+		frame[i] = micSample
+	}
+
+	m.onFrame(frame)
+
+	return nil
+}
+
+func (m *fakeMic[Info]) Stop() error  { return nil }
+func (m *fakeMic[Info]) Close() error { return nil }
+
+func (m *fakeMic[Info]) Info() Info {
+	var none Info
+
+	return none
+}
+
+// openFakeMic is passed to audio.NewBroadcastEncoder without type arguments. The
+// audio package does not export the stream type that an opener returns, so the
+// compiler has to fill it in: Stream is that type, and Info what its Info returns.
+func openFakeMic[Stream interface{ Info() Info }, Info any](onFrame func([]int16)) (Stream, error) {
+	return any(&fakeMic[Info]{onFrame: onFrame}).(Stream), nil
+}
+
+// ─── fakeParkedGate ──────────────────────────────────────────────────────────
+
+// fakeParkedGate keeps frames waiting in the encoder until open is closed, and
+// then asks the real gate about each one.
+type fakeParkedGate struct {
+	audio.TxGate
+	open chan struct{}
+}
+
+func (g fakeParkedGate) Acquire() bool {
+	<-g.open
+
+	return g.TxGate.Acquire()
+}
+
+// ─── fakeSaver ───────────────────────────────────────────────────────────────
+
+// fakeSaver is the config file that remembers the talk group.
+type fakeSaver struct {
+	mu    sync.Mutex // protects the fields below
+	saved []int
+	err   error
+	takes time.Duration // how long a write takes
+}
+
+func (f *fakeSaver) save(group int) error {
+	f.mu.Lock()
+	takes := f.takes
+	f.mu.Unlock()
+
+	time.Sleep(takes)
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.saved = append(f.saved, group)
+
+	return f.err
+}
+
+// set says how the following writes go.
+func (f *fakeSaver) set(takes time.Duration, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.takes, f.err = takes, err
+}
+
+// take returns what was written since the last call.
+func (f *fakeSaver) take() []int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	saved := f.saved
+	f.saved = nil
+
+	return saved
 }

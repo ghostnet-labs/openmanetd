@@ -130,12 +130,26 @@ func micGainQ8(gain float32) int32 {
 // BroadcastEncoder construction so this package never touches port lists.
 type SendFn func(payload []byte)
 
+// TxGate brackets encoding and sending one frame. Release follows only a true
+// Acquire.
+type TxGate interface {
+	Acquire() bool
+	Release()
+}
+
 // Deps is the dependency bundle BroadcastEncoder needs from the parent
 // package. Construct it once at startup and pass to NewBroadcastEncoder.
 type Deps struct {
-	Log               zerolog.Logger
-	Encoder           codec.AudioEncoder
-	Send              SendFn
+	Log     zerolog.Logger
+	Encoder codec.AudioEncoder
+	// Gate is asked before each queued frame and turns it away with a false. Nil
+	// means that every frame is sent.
+	Gate TxGate
+	Send SendFn
+	// OnFrame gets each frame that is about to be sent, after gain and before
+	// encoding. It runs on the encode goroutine between Acquire and Release, so it
+	// must not block. It must not keep pcm, which goes back to a pool. Nil means off.
+	OnFrame           func(pcm []int16)
 	Tap               *atomic.Pointer[chan []float32]
 	InputDeviceSpec   string
 	OutputDeviceSpec  string
@@ -198,16 +212,19 @@ type captureOpener func(onFrame func(samples []int16)) (captureStream, error)
 // Under the unified design the underlying audio device is opened once at
 // StartHardware and stays open for the lifetime of the comms run. The
 // captureCallback always fires; txEnabled (an atomic bool toggled by
-// beginTransmission / endTransmission) gates whether captured frames
+// startTransmission / endTransmission) gates whether captured frames
 // reach the Opus encoder. The VOX tap runs regardless of the gate so the
 // ROIP control source can drive PTT off the same always-on capture.
 type BroadcastEncoder struct {
 	s                captureStream
+	created          time.Time // never written again
 	encCh            chan *[]int16
 	done             chan struct{}
 	deps             Deps
 	framesDropped    atomic.Int64
 	framesEncoded    atomic.Int64
+	capturePeak      atomic.Int32
+	preEncodePeak    atomic.Int32
 	captureGapMaxNs  atomic.Int64
 	encodeErrors     atomic.Int64
 	framesCaptured   atomic.Int64
@@ -216,6 +233,7 @@ type BroadcastEncoder struct {
 	encodeDurCount   atomic.Int64
 	captureLateCount atomic.Int64
 	lastCaptureNs    atomic.Int64
+	lastFrame        atomic.Int64 // when the last frame came, in ns after created; -1 before the first
 	txEnabled        atomic.Bool
 	overBudgetWarned atomic.Bool
 }
@@ -231,10 +249,12 @@ var _ device.AudioStream = (*BroadcastEncoder)(nil)
 // encoder itself has no dependency on the audio backend.
 func NewBroadcastEncoder(deps Deps, open captureOpener) (*BroadcastEncoder, error) {
 	be := &BroadcastEncoder{
-		deps:  deps,
-		encCh: make(chan *[]int16, broadcastEncoderChanDepth),
-		done:  make(chan struct{}),
+		created: time.Now(),
+		deps:    deps,
+		encCh:   make(chan *[]int16, broadcastEncoderChanDepth),
+		done:    make(chan struct{}),
 	}
+	be.lastFrame.Store(-1)
 
 	s, err := open(be.captureCallback)
 	if err != nil {
@@ -256,7 +276,7 @@ func NewBroadcastEncoder(deps Deps, open captureOpener) (*BroadcastEncoder, erro
 // observed by the next captureCallback invocation from the audio thread.
 //
 // SetTxEnabled is the canonical per-PTT toggle. The comms package's
-// transmit.beginTransmission / endTransmission drive it. Start/Stop
+// transmit.startTransmission / endTransmission drive it. Start/Stop
 // on BroadcastEncoder control the underlying device lifecycle and are
 // called once per StartHardware cycle, not per PTT.
 func (be *BroadcastEncoder) SetTxEnabled(v bool) {
@@ -274,6 +294,8 @@ func (be *BroadcastEncoder) SetTxEnabled(v bool) {
 		// callback.
 		be.framesCaptured.Store(0)
 		be.framesEncoded.Store(0)
+		be.capturePeak.Store(0)
+		be.preEncodePeak.Store(0)
 		be.framesDropped.Store(0)
 		be.encodeErrors.Store(0)
 		be.encodeDurMaxNs.Store(0)
@@ -322,7 +344,9 @@ func (be *BroadcastEncoder) SetTxEnabled(v bool) {
 //  3. Copy the int16 frame into a pooled buffer and non-blockingly hand
 //     it to the encode goroutine via encCh.
 func (be *BroadcastEncoder) captureCallback(in []int16) {
-	be.recordCaptureArrival(time.Now())
+	now := time.Now()
+	be.recordCaptureArrival(now)
+	be.recordLastFrame(now)
 
 	// Optional VOX tap. The ROIP VOX consumer (control/roip.go) operates on
 	// float32 frames for RMS energy. This is a boundary conversion off the
@@ -372,7 +396,7 @@ func (be *BroadcastEncoder) captureCallback(in []int16) {
 	}
 }
 
-// encodeLoop drains encCh, applying gain → Opus EncodeS16 → RTP send.
+// encodeLoop drains encCh, applying gate → gain → Opus EncodeS16 → RTP send.
 // Exits when encCh is closed by Close.
 func (be *BroadcastEncoder) encodeLoop() {
 	defer close(be.done)
@@ -382,14 +406,26 @@ func (be *BroadcastEncoder) encodeLoop() {
 	}
 }
 
-// encodeOne processes a single captured frame: applies mic gain in the
-// integer domain (soft-knee limited to int16 range), encodes via EncodeS16, and
-// ships the payload via Deps.Send. Pool buffers are released via defer so
-// a panic in the encoder still returns them.
+// encodeOne processes a single captured frame: asks Deps.Gate whether it may be
+// sent, applies mic gain in the integer domain (soft-knee limited to int16 range),
+// hands the result to Deps.OnFrame, encodes via EncodeS16, and ships the payload via
+// Deps.Send. Pool buffers and the gate are released via defer so a panic in the
+// encoder still returns them.
+//
+// No counter shows a frame that the gate refused, and no other counter includes it.
 func (be *BroadcastEncoder) encodeOne(fp *[]int16) {
 	defer audiopool.Int16Pool.Put(fp)
 
+	if gate := be.deps.Gate; gate != nil {
+		if !gate.Acquire() {
+			return
+		}
+
+		defer gate.Release()
+	}
+
 	pcm := *fp
+	recordPCM16Peak(&be.capturePeak, pcm)
 
 	if q := micGainQ8(be.deps.MicGain); q != unityGainQ8 {
 		// Apply gain in Q8 fixed point, limited by the soft knee. The
@@ -400,6 +436,12 @@ func (be *BroadcastEncoder) encodeOne(fp *[]int16) {
 		for i, v := range pcm {
 			pcm[i] = softKnee((int32(v) * q) >> gainQ8Shift)
 		}
+	}
+
+	recordPCM16Peak(&be.preEncodePeak, pcm)
+
+	if be.deps.OnFrame != nil {
+		be.deps.OnFrame(pcm)
 	}
 
 	bufPtr := audiopool.EncBufPool.Get().(*[]byte) //nolint:forcetypeassert
@@ -465,6 +507,25 @@ func (be *BroadcastEncoder) recordCaptureArrival(now time.Time) {
 	if deltaNs >= 2*frameDuration.Nanoseconds() {
 		be.captureLateCount.Add(1)
 	}
+}
+
+// LastFrameAt returns when the last frame came from the sound card, and the zero time until
+// the first one. Frames come whether the TX gate is open or not, so a time that
+// stands still means that the card is gone. Unlike the statistics of a TX cycle, it is not
+// reset by SetTxEnabled.
+func (be *BroadcastEncoder) LastFrameAt() time.Time {
+	sinceCreated := be.lastFrame.Load()
+	if sinceCreated < 0 {
+		return time.Time{}
+	}
+
+	return be.created.Add(time.Duration(sinceCreated))
+}
+
+// recordLastFrame keeps the distance to created instead of the time itself. That way
+// LastFrameAt returns a monotonic time, which does not move when the clock is set.
+func (be *BroadcastEncoder) recordLastFrame(now time.Time) {
+	be.lastFrame.Store(int64(now.Sub(be.created)))
 }
 
 // recordEncodeDuration accumulates the encode-time stats and emits a
@@ -534,4 +595,27 @@ func (be *BroadcastEncoder) Close() error {
 	}
 
 	return nil
+}
+
+// recordPCM16Peak measures magnitude on the encode worker, without retaining
+// audio or adding work to the capture callback. int32 handles -32768 safely.
+func recordPCM16Peak(counter *atomic.Int32, pcm []int16) {
+	var peak int32
+
+	for _, sample := range pcm {
+		v := int32(sample)
+		if v < 0 {
+			v = -v
+		}
+
+		if v > peak {
+			peak = v
+		}
+	}
+
+	for old := counter.Load(); peak > old; old = counter.Load() {
+		if counter.CompareAndSwap(old, peak) {
+			return
+		}
+	}
 }

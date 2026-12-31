@@ -2,12 +2,14 @@ package openmanet
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
 	"math/rand"
 	"net/http"
 	_ "net/http/pprof" //nolint:gosec
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"syscall"
@@ -49,14 +51,27 @@ func Start(staticFS fs.FS) {
 		ctx, cancel = context.WithCancel(context.Background())
 		banner      = figure.NewFigure("OpenMANET", "big", true)
 		c           = make(chan os.Signal, 1)
+		log         = logger.InitLogging(ctx) // reads viper, so before config.New
 		cfg         = config.New(nil)
-		log         = logger.InitLogging(ctx)
 		gps         *gpsd.GPSService
 		manager     *mgmt.ManagementConfig
 	)
 
 	banner.Print()
 	applyRuntimeTuning(cfg, log)
+
+	// Built before comms: the link watcher reads this cache, and Start runs
+	// one synchronous refresh so the cache is warm before the first Enable.
+	// BatctlSnapshotter owns one background goroutine that refreshes the
+	// outputs of batctl oj / nj / mj / gwj plus /tmp/bat-hosts every 5s.
+	// Every RPC handler that used to fork batctl per-request now reads from
+	// the shared cache via the snapshotter's typed accessors.
+	batctlSnapshotter := handlers.NewBatctlSnapshotter(
+		logger.GetLogger("batctl-snapshot"),
+		cfg.GetAlfredBatInterface(),
+		handlers.DefaultBatctlSnapshotInterval,
+	)
+	batctlSnapshotter.Start(ctx)
 
 	// Create Comms manager (always, so the API handler can use it even if comms is currently disabled)
 	mixerVol := &alsa.Volume{
@@ -68,6 +83,16 @@ func Start(staticFS fs.FS) {
 		),
 	}
 	commsManager := comms.NewCommsManager(cfg, logger.GetLogger("comms"), mixerVol)
+	// The probe must be set before the first Enable, or that run has no watcher.
+	commsManager.SetLinkProbe(newLinkProbe(batctlSnapshotter))
+
+	// Set before the first Enable too, or that run has no token for the radio device. The
+	// servers go by the same settings. They keep the login as it is now, so this does too.
+	authEnabled := cfg.GetAuthEnable()
+	roapiTokenFile := prepareRoapiToken(commsManager, cfg.GetConfigFilePath(), authEnabled,
+		cfg.GetCommsRoapiRequireToken, logger.GetLogger("comms"))
+
+	bluetoothManager, stopBluetooth := startConfiguredBluetooth(ctx, commsManager, cfg, logger.GetLogger("bluetooth"))
 
 	if board.CommsSupported() && cfg.GetCommsEnable() {
 		if err := commsManager.Enable(); err != nil {
@@ -134,6 +159,11 @@ func Start(staticFS fs.FS) {
 		log.Error().Err(err).Msg("Error clearing batman-adv hosts file on startup")
 	}
 
+	// The snapshotter's first refresh ran before the clear above, so its
+	// cache holds the stale hosts file. Ask for a fresh one now instead of
+	// waiting for the next tick.
+	batctlSnapshotter.RequestRefresh()
+
 	// Create BLOS manager (always, so the API handler can use it even if BLOS is currently disabled)
 	blosManager := blos.NewBLOSManager(cfg, logger.GetLogger("blos"))
 
@@ -164,17 +194,6 @@ func Start(staticFS fs.FS) {
 	jamDetector := startJamdetect(ctx, cfg, manager, gps, log)
 
 	startInstrumentationWorker(ctx, cfg, blosManager, sysupgradeMgr, mixerVol, wifiProvider, hwManager, jamDetector, log)
-
-	// BatctlSnapshotter owns one background goroutine that refreshes the
-	// outputs of batctl oj / nj / mj / gwj plus /tmp/bat-hosts every 5s.
-	// Every RPC handler that used to fork batctl per-request now reads
-	// from the shared cache via the snapshotter's typed accessors.
-	batctlSnapshotter := handlers.NewBatctlSnapshotter(
-		logger.GetLogger("batctl-snapshot"),
-		cfg.GetAlfredBatInterface(),
-		handlers.DefaultBatctlSnapshotInterval,
-	)
-	batctlSnapshotter.Start(ctx)
 
 	// SystemSnapshotter refreshes /proc/uptime, /proc/meminfo,
 	// /proc/loadavg, /overlay, and service PID files every 2s. Each
@@ -242,7 +261,7 @@ func Start(staticFS fs.FS) {
 		authenticator auth.Authenticator
 	)
 
-	if cfg.GetAuthEnable() {
+	if authEnabled {
 		sessionStore = auth.NewSessionStore(
 			time.Duration(cfg.GetAuthSessionMaxAgeSecs())*time.Second,
 			cfg.GetAuthSessionMaxSize(),
@@ -297,7 +316,8 @@ func Start(staticFS fs.FS) {
 		SessionStore:        sessionStore,
 		Authenticator:       authenticator,
 		Sysupgrade:          sysupgradeMgr,
-		AuthEnabled:         cfg.GetAuthEnable(),
+		AuthEnabled:         authEnabled,
+		RoapiToken:          roapiTokenFile.Token,
 		SetupUCIReader:      setupReader,
 		SetupSnapshotter:    setupSnapshotter,
 		SetupPasswordSetter: &auth.ChpasswdSetter{},
@@ -330,6 +350,8 @@ func Start(staticFS fs.FS) {
 		interfaceProvider.WifiInterfaces = wifiProvider.Interfaces
 	}
 
+	apiServer.BluetoothManager = bluetoothManager
+
 	api := server.NewAPIServer(apiServer)
 
 	// ATAK feed (GHO-94): this node, its mesh links, aircraft and jamming
@@ -356,7 +378,7 @@ func Start(staticFS fs.FS) {
 
 	termMgr := buildTerminalManager(cfg, log)
 
-	frontendServer := frontend.NewFrontendServer(ctx, cfg, staticFS, sessionStore, cfg.GetAuthEnable(), termMgr)
+	frontendServer := frontend.NewFrontendServer(ctx, cfg, staticFS, sessionStore, authEnabled, termMgr)
 
 	go func() {
 		if err := frontendServer.Run(ctx); err != nil {
@@ -370,17 +392,14 @@ func Start(staticFS fs.FS) {
 	// Cancel context to signal all context-aware goroutines (mgmt workers, hub, etc.)
 	cancel()
 
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
-
-	_ = api.Stop(shutdownCtx)
-
-	shutdownCancel()
+	_ = stopAPI(api, commsManager)
 
 	// The feed reads the database; let it exit before closing it.
 	<-takDone
 
 	_ = database.CloseConnection()
 
+	stopBluetooth()
 	commsManager.Disable()
 	blosManager.Disable()
 
@@ -432,6 +451,54 @@ func newSysupgradeManager(cfg *config.Config, log zerolog.Logger) *sysupgrade.Ma
 		PersistentLogDir:    "/etc/openmanetd/sysupgrade",
 		DisableOnlineCheck:  !onlineCheck,
 	})
+}
+
+// prepareRoapiToken returns the file with the radio device's access token. Each time that
+// comms starts ROAPI, it logs whether devices need the token, and has it loaded if they do.
+// They do while both the login is on and required says so.
+// The file is made then, not before. It lies next to the config file. Without a config file
+// there is no place for it, and devices that need a token are refused.
+func prepareRoapiToken(c interface{ SetRoapiPrepare(func() error) }, configPath string, authEnabled bool, required func() bool, log zerolog.Logger) *auth.TokenFile {
+	token := &auth.TokenFile{}
+	if configPath != "" {
+		token.Path = filepath.Join(filepath.Dir(configPath), "roapi.token")
+	}
+
+	c.SetRoapiPrepare(func() error {
+		if !authEnabled || !required() {
+			log.Info().Msg("comms: Radio over API is on; devices connect without an access token")
+
+			return nil
+		}
+
+		if err := token.Ensure(); err != nil {
+			return fmt.Errorf("prepare the access token: %w", err)
+		}
+
+		log.Info().Str("file", token.Path).Msg("comms: Radio over API is on; devices need the access token")
+
+		return nil
+	})
+
+	return token
+}
+
+// stopAPI gives the calls that are open 10 s to end. It ends a ROAPI session first,
+// because the open stream would take all of that time.
+func stopAPI(api interface{ Stop(context.Context) error }, c comms.CommsLifecycle) error {
+	// The engine that runs counts, not the setting, which may have changed since.
+	if comms.Default().Roapi() != nil {
+		c.Disable()
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := api.Stop(ctx); err != nil {
+		return fmt.Errorf("stop the API server: %w", err)
+	}
+
+	return nil
 }
 
 // startInstrumentationWorker constructs the instrumentation snapshot

@@ -122,13 +122,8 @@ func NewFrontendAuthMiddleware(store *SessionStore, enabled bool) func(http.Hand
 //
 // Returns nil when the request carries none, or the header is malformed.
 func sessionTokens(r *http.Request) []string {
-	if h := r.Header.Get("Authorization"); h != "" {
-		const prefix = "Bearer "
-		if len(h) > len(prefix) && strings.EqualFold(h[:len(prefix)], prefix) {
-			if token := strings.TrimSpace(h[len(prefix):]); token != "" {
-				return []string{token}
-			}
-		}
+	if token := bearerToken(r.Header); token != "" {
+		return []string{token}
 	}
 
 	tokens := make([]string, 0, 2)
@@ -153,6 +148,19 @@ func lookupSession(store *SessionStore, r *http.Request) (*Session, bool) {
 	}
 
 	return nil, false
+}
+
+// bearerToken returns the token of an "Authorization: Bearer <token>" header,
+// or "" when the header is absent or malformed. The scheme is case-insensitive.
+func bearerToken(header http.Header) string {
+	const prefix = "Bearer "
+
+	h := header.Get("Authorization")
+	if len(h) > len(prefix) && strings.EqualFold(h[:len(prefix)], prefix) {
+		return strings.TrimSpace(h[len(prefix):])
+	}
+
+	return ""
 }
 
 // UsernameFromContext returns the authenticated username stored in ctx, or an

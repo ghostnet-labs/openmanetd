@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/openmanet/openmanetd/internal/comms/control"
+	"github.com/openmanet/openmanetd/internal/comms/linkwatch"
+	"github.com/openmanet/openmanetd/internal/comms/roapi"
 	"github.com/openmanet/openmanetd/internal/comms/talkgroup"
 	"github.com/openmanet/openmanetd/internal/comms/webaudio"
 	"github.com/openmanet/openmanetd/internal/config"
@@ -138,21 +140,14 @@ func (s *Service) applyReceivePlayback(portIdx int) {
 				Msg("comms: failed to sleep playback stream on RX disable")
 		}
 
+		s.Rt.dropUnheardRadio()
+
 		return
 	}
 
 	// Discard beeps queued while the stream was asleep — a stale start
 	// tone from minutes ago must not play the moment the port wakes.
-	if pc.PlaybackBuffer != nil {
-	drain:
-		for {
-			select {
-			case <-pc.PlaybackBuffer:
-			default:
-				break drain
-			}
-		}
-	}
+	drainFrames(pc.PlaybackBuffer)
 
 	if err := pc.startPlayback(); err != nil {
 		s.Cfg.Log.Warn().Err(err).Int("port", pc.cfg.Port).
@@ -239,6 +234,22 @@ func (s *Service) notifyDirection(portIdx int) {
 	})
 }
 
+// talkGroupIndex returns the index in Ports of the given talk group.
+func (rt *CommsRuntime) talkGroupIndex(channel int) (int, error) {
+	port, err := config.TalkGroupPort(channel)
+	if err != nil {
+		return -1, err
+	}
+
+	for i, pc := range rt.Ports {
+		if pc.cfg.Port == port {
+			return i, nil
+		}
+	}
+
+	return -1, fmt.Errorf("comms: talk group %d is not provisioned", channel)
+}
+
 // SelectTalkGroup makes channel the single active talk group: RX+TX on
 // its port, all other ports disabled. All selection sources (RPC, GPIO,
 // web) funnel through here so every consumer of the event registry sees
@@ -250,25 +261,11 @@ func (s *Service) SelectTalkGroup(channel int, src talkgroup.Source) error {
 		return ErrNotRunning
 	}
 
-	targetPort, err := config.TalkGroupPort(channel)
-	if err != nil {
-		return err
-	}
-
 	rt := s.Rt
 
-	targetIdx := -1
-
-	for i, pc := range rt.Ports {
-		if pc.cfg.Port == targetPort {
-			targetIdx = i
-
-			break
-		}
-	}
-
-	if targetIdx == -1 {
-		return fmt.Errorf("comms: talk group %d is not provisioned", channel)
+	targetIdx, err := rt.talkGroupIndex(channel)
+	if err != nil {
+		return err
 	}
 
 	// Phase 1 — atomic flips only, serialized by selectMu. No device I/O
@@ -277,6 +274,12 @@ func (s *Service) SelectTalkGroup(channel int, src talkgroup.Source) error {
 	// reconciled unlocked in phase 2, each start/stop serialized by the
 	// port's own playbackMu.
 	rt.selectMu.Lock()
+
+	if rt.selectionsEnded { // the caller found the service just before comms stopped
+		rt.selectMu.Unlock()
+
+		return ErrNotRunning
+	}
 
 	var (
 		changed   bool
@@ -439,4 +442,57 @@ func (s *Service) WebAudioBridge() *webaudio.Bridge {
 	}
 
 	return s.Rt.WebBridge
+}
+
+// Roapi returns the engine that a radio device connects to, or nil when ROAPI or comms is
+// not running. It can stop at any moment, and then refuses the device.
+func (s *Service) Roapi() *roapi.Engine {
+	if s == nil || s.Rt == nil {
+		return nil
+	}
+
+	return s.Rt.Roapi
+}
+
+// PTTBlockedNoPeers reports whether a PTT press now would be refused for
+// lack of mesh peers. The web PTT path asks before queueing a press, with the
+// same predicate startTransmission applies to hardware PTT. It does not count
+// a refusal; an isolated answer does ask the link cache to refresh. False
+// when comms is not running.
+func (s *Service) PTTBlockedNoPeers() bool {
+	if s == nil || s.Cfg == nil || s.Rt == nil {
+		return false
+	}
+
+	return s.Cfg.blockedNoPeers(s.Rt)
+}
+
+// IsBroadcasting reports whether a transmission is open. False when comms is
+// not running.
+func (s *Service) IsBroadcasting() bool {
+	if s == nil || s.Rt == nil {
+		return false
+	}
+
+	return s.Rt.Broadcasting.Load()
+}
+
+// NotePTTBlocked counts one PTT press refused outside the transmit path
+// (the web RPC). Nil-safe: a no-op when comms or the watcher is absent.
+func (s *Service) NotePTTBlocked() {
+	if s == nil || s.Rt == nil || s.Rt.Link == nil {
+		return
+	}
+
+	s.Rt.Link.NotePTTBlocked()
+}
+
+// LinkStatus returns the link watcher's current view. ok is false when
+// comms is not running or no link watcher is wired.
+func (s *Service) LinkStatus() (linkwatch.Status, bool) {
+	if s == nil || s.Rt == nil || s.Rt.Link == nil {
+		return linkwatch.Status{}, false
+	}
+
+	return s.Rt.Link.Status(), true
 }

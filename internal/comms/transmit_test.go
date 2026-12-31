@@ -45,7 +45,7 @@ func newTestRuntime(stream BroadcastCapture) *CommsRuntime {
 func beginTestTransmission(t *testing.T, cfg *CommsConfig, rt *CommsRuntime) {
 	t.Helper()
 
-	if timer := cfg.beginTransmission(t.Context(), rt); timer != nil {
+	if timer := cfg.startTransmission(t.Context(), rt); timer != nil {
 		defer timer.Stop()
 
 		select {
@@ -66,7 +66,7 @@ func TestBeginTransmission_CanceledContextDoesNotStart(t *testing.T) {
 			cfg.PttStartDelayMs = delay
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
-			cfg.beginTransmission(ctx, rt)
+			cfg.startTransmission(ctx, rt)
 
 			assert.Zero(t, stream.txEnableCalls)
 			assert.False(t, rt.Broadcasting.Load())
@@ -534,7 +534,7 @@ func TestRun_ExitClosesActiveTXGate(t *testing.T) {
 func TestPendingPTTStart_DuplicatePressAfterExpiryKeepsDeadline(t *testing.T) {
 	stream := &mockStream{}
 	rt := newTestRuntime(stream)
-	rt.Broadcasting.Store(true)
+	require.True(t, rt.claimTx(talkerHeadset))
 
 	cfg := newSilentComms()
 	timer := time.NewTimer(time.Hour)

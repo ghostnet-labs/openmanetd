@@ -1,8 +1,8 @@
 {
   "tolerancePercent": 5,
   "baseline": {
-    "initialJs": 211205,
-    "totalJs": 414291,
-    "totalCss": 18048
+    "initialJs": 217756,
+    "totalJs": 435730,
+    "totalCss": 19632
   }
 }

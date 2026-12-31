@@ -11,25 +11,47 @@ import (
 const (
 	defaultControlSourceOpenVLM = "openvlm"
 	defaultControlSourceNanoPTT = "nanoptt"
+	controlSourceBS22           = "bs22"
+	controlSourceBlueALSAXEvent = "bluealsa_xevent"
 	controlSourceROIP           = "roip"
 	controlSourceWeb            = "web"
-	controlSourceBluealsaXEvent = "bluealsa_xevent"
+	controlSourceNone           = "none"
 )
 
 // normalizeControlSource maps raw config strings to canonical control source names.
 // Unrecognized values (including empty string) default to "openvlm".
 func normalizeControlSource(src string) string {
 	switch strings.ToLower(strings.TrimSpace(src)) {
-	case controlSourceBluealsaXEvent:
-		return controlSourceBluealsaXEvent
+	case controlSourceBS22:
+		return controlSourceBS22
+	case controlSourceBlueALSAXEvent:
+		return controlSourceBlueALSAXEvent
 	case defaultControlSourceNanoPTT:
 		return defaultControlSourceNanoPTT
 	case controlSourceROIP:
 		return controlSourceROIP
 	case controlSourceWeb:
 		return controlSourceWeb
+	case controlSourceNone:
+		return controlSourceNone
 	default:
 		return defaultControlSourceOpenVLM
+	}
+}
+
+// RoapiAvailable reports whether ROAPI (Radio over API) can run with the given
+// control source setting. A Bluetooth PTT source rules it out whatever the
+// control source says.
+func RoapiAvailable(controlSource string, bluetoothPTT bool) bool {
+	if bluetoothPTT {
+		return false
+	}
+
+	switch normalizeControlSource(controlSource) {
+	case defaultControlSourceOpenVLM, defaultControlSourceNanoPTT, controlSourceNone:
+		return true
+	default:
+		return false
 	}
 }
 
