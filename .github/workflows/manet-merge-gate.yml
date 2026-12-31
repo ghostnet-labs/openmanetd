@@ -41,7 +41,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ghostnet-labs/docs
-          ref: c6a772c73a9beef0b5f5d57ada16dc2d74fe0415
+          ref: 414df1814b48e58bb83fa4ed3ec8336f9c07a8b1
           persist-credentials: false
       - name: Check out the runner policy
         uses: actions/checkout@v4
