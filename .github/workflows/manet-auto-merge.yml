@@ -3,8 +3,6 @@ on:
   workflow_run:
     workflows: ["Manet merge gate","Build Frontend Assets","CodeQL Advanced","Frontend Tests","Go Tests","Frontend E2E"]
     types: [completed]
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, edited]
   pull_request_review:
     types: [submitted, dismissed]
   # Low-frequency fallback for dependencies and resolved conversations that
@@ -26,9 +24,6 @@ concurrency:
 jobs:
   merge:
     name: Handle passing PRs
-    # Self-hosted is safe here: pull_request_target runs only base-branch
-    # workflow code, and this job never checks out or executes PR-head code
-    # (it checks out a pinned docs commit and makes API calls).
     # Hosted on purpose: this job holds a write token, so it must not share a persistent
     # self-hosted runner with jobs that run PR code. Revisit with dedicated JIT runners.
     runs-on: ubuntu-24.04
