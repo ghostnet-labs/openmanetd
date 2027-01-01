@@ -23,7 +23,6 @@ jobs:
     permissions:
       actions: read
     outputs:
-      mac: ${{ steps.pick.outputs.mac }}
       arc: ${{ steps.pick.outputs.arc }}
       build: ${{ steps.pick.outputs.build }}
     steps:
