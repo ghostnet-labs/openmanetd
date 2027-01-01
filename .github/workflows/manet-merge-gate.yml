@@ -34,8 +34,10 @@ jobs:
   gate:
     name: Manet merge gate
     if: ${{ !cancelled() && github.event.action != 'closed' }}
+    # Same-repo PRs use the small ghostnet-gate pool in the Linux VM, because this
+    # job only waits, for hours at times. Fork PRs stay on hosted runners.
     needs: studio
-    runs-on: ${{ github.event.pull_request.head.repo.full_name == github.repository && needs.studio.outputs.mac != 'false' && fromJSON('["self-hosted", "macOS", "ARM64"]') || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.studio.outputs.arc != 'false' && 'ghostnet-gate' || 'ubuntu-24.04' }}
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
